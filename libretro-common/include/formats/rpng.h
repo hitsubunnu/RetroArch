@@ -81,6 +81,13 @@ const uint32_t *rpng_apng_stream_next(rpng_apng_stream_t *s,
 bool rpng_apng_stream_set_argb(rpng_apng_stream_t *s, int argb);
 void rpng_apng_stream_rewind(rpng_apng_stream_t *s);
 
+/* Lend output storage for fully indexed, full-canvas SOURCE animations
+ * without PREVIOUS disposal. Stride is in pixels (0 means width). False
+ * leaves the previous output unchanged. Caller owns the buffer, which is
+ * written only by next(); NULL restores the private canvas. */
+bool rpng_apng_stream_set_output_stride(rpng_apng_stream_t *s,
+      uint32_t *out, unsigned stride);
+
 /* Progressive open over a partially-resident buffer: only the first
  * 'avail' bytes are guaranteed present.  Succeeds once the header and
  * at least one frame are in; move the bound with
@@ -107,8 +114,6 @@ size_t rpng_apng_stream_consumed(const rpng_apng_stream_t *s);
 void rpng_apng_stream_next_span(const rpng_apng_stream_t *s,
       size_t *lo, size_t *hi);
 
-rpng_t *rpng_alloc(void);
-
 void rpng_free(rpng_t *rpng);
 
 bool rpng_iterate_image(rpng_t *rpng);
@@ -118,6 +123,36 @@ int rpng_process_image(rpng_t *rpng,
       bool supports_rgba);
 
 bool rpng_start(rpng_t *rpng);
+
+/* What the image header says, as the PNG stores it: @color_type and
+ * @depth are IHDR's (0 gray, 2 RGB, 3 palette, 4 gray+alpha, 6 RGBA; 1
+ * to 16 bits), @interlace is 1 for Adam7, and @has_trns says a tRNS
+ * chunk was seen - final once rpng_iterate_image has walked the chunks
+ * (returned false), since tRNS sits between IHDR and the image data.
+ * Returns false before IHDR has been read. */
+struct rpng_info
+{
+   unsigned width;
+   unsigned height;
+   uint8_t  depth;
+   uint8_t  color_type;
+   uint8_t  interlace;
+   uint8_t  has_trns;
+};
+
+bool rpng_get_info(const rpng_t *rpng, struct rpng_info *info);
+
+/* Decode into the caller's memory instead of a buffer rpng allocates:
+ * @dst holds the image's rows @stride pixels apart (at least its
+ * width), 32 bits a pixel in the format rpng_process_image is asked
+ * for, and rpng_process_image hands back @dst as the image, which the
+ * caller keeps (it is not to be freed as an allocated one would be).
+ * Set after the chunk walk and before the first rpng_process_image;
+ * NULL goes back to allocating. Pixels between a row's end and the
+ * next row's start are not written.
+ * Returns false when it is too late, IHDR has not been read, or @stride
+ * is short of the width. */
+bool rpng_set_output(rpng_t *rpng, uint32_t *dst, size_t stride);
 
 /* Source pixel format for the encoder.  Bytes-per-pixel alone cannot
  * select the 32-bit path: ARGB32 and RGBA32 are both four bytes per
@@ -139,7 +174,11 @@ enum rpng_pixfmt
     * scaler, so the emitted pixels are identical to the historical
     * convert-then-encode path. */
    RPNG_PIXFMT_XRGB8888,
-   RPNG_PIXFMT_RGB565
+   RPNG_PIXFMT_RGB565,
+   /* 32-bit X8B8G8R8 - R,G,B,X ascending in memory, the RGBA32 byte
+    * order with its fourth byte ignored - encoded as 8-bit RGB (colour
+    * type 2), converted per row inside the encoder like XRGB8888. */
+   RPNG_PIXFMT_XBGR8888
 };
 
 struct rpng_hdr_metadata;

@@ -48,7 +48,7 @@ COMMON = [
 ]
 
 PROFILES = {
-    'desktop': ['HAVE_VULKAN', 'HAVE_QT', 'HAVE_DISCORD'],
+    'desktop': ['HAVE_VULKAN', 'HAVE_QT', 'HAVE_DISCORD', 'HAVE_VIDEO_WINDOWS'],
     'android': ['ANDROID', 'RARCH_MOBILE', 'HAVE_VULKAN', 'HAVE_VIDEO_WINDOWS'],
     'console': ['RARCH_CONSOLE'],
 }
@@ -73,7 +73,7 @@ UNITY_EXTRA = [
     'HAVE_STDIN_CMD', 'HAVE_RWAV', 'HAVE_ONLINE_UPDATER',
     'HAVE_UPDATE_ASSETS', 'HAVE_CORE_INFO_CACHE', 'HAVE_DSP_FILTER',
     'HAVE_VIDEO_FILTER', 'HAVE_7ZIP', 'HAVE_RPNG', 'HAVE_RJPEG',
-    'HAVE_RBMP', 'HAVE_RTGA',
+    'HAVE_RBMP', 'HAVE_RTGA', 'HAVE_RGIF',
 ]
 
 # The unity check compiles at -Werror, so it gets its own profile set:
@@ -86,7 +86,7 @@ UNITY_EXTRA = [
 # platform-independent, so mobile coverage of the def-file guards is
 # what matters, not the ANDROID spelling.
 UNITY_PROFILES = {
-    'desktop': ['HAVE_VULKAN', 'HAVE_QT', 'HAVE_DISCORD'],
+    'desktop': ['HAVE_VULKAN', 'HAVE_QT', 'HAVE_DISCORD', 'HAVE_VIDEO_WINDOWS'],
     'mobile':  ['RARCH_MOBILE', 'HAVE_VULKAN'],
     'console': ['RARCH_CONSOLE'],
 }

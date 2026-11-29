@@ -109,6 +109,7 @@ GENERIC_DEFERRED_PUSH(deferred_push_content_collection_list,        DISPLAYLIST_
 GENERIC_DEFERRED_PUSH(deferred_push_configurations_list,            DISPLAYLIST_CONFIGURATIONS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_load_content_special,           DISPLAYLIST_LOAD_CONTENT_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_load_content_list,              DISPLAYLIST_LOAD_CONTENT_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_manual_content_scan_dir_list,   DISPLAYLIST_MANUAL_CONTENT_SCAN_DIR_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_dump_disk_list,                 DISPLAYLIST_DUMP_DISC)
 #ifdef HAVE_LAKKA
 GENERIC_DEFERRED_PUSH(deferred_push_eject_disc,                     DISPLAYLIST_EJECT_DISC)
@@ -142,6 +143,8 @@ GENERIC_DEFERRED_PUSH(deferred_push_images,                         DISPLAYLIST_
 GENERIC_DEFERRED_PUSH(deferred_push_audio_dsp_plugin,               DISPLAYLIST_AUDIO_FILTERS)
 GENERIC_DEFERRED_PUSH(deferred_push_cheat_file_load,                DISPLAYLIST_CHEAT_FILES)
 GENERIC_DEFERRED_PUSH(deferred_push_cheat_file_load_append,         DISPLAYLIST_CHEAT_FILES)
+GENERIC_DEFERRED_PUSH(deferred_push_cheat_file_load_list,           DISPLAYLIST_CHEAT_FILE_LOAD_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_cheat_file_load_append_list,    DISPLAYLIST_CHEAT_FILE_LOAD_APPEND_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_remap_file_load,                DISPLAYLIST_REMAP_FILES)
 GENERIC_DEFERRED_PUSH(deferred_push_override_file_load,             DISPLAYLIST_CONFIG_FILES)
 GENERIC_DEFERRED_PUSH(deferred_push_record_configfile,              DISPLAYLIST_RECORD_CONFIG_FILES)
@@ -163,6 +166,7 @@ GENERIC_DEFERRED_PUSH(deferred_push_rdb_collection,                 DISPLAYLIST_
 GENERIC_DEFERRED_PUSH(deferred_main_menu_list,                      DISPLAYLIST_MAIN_MENU)
 GENERIC_DEFERRED_PUSH(deferred_music_list,                          DISPLAYLIST_MUSIC_LIST)
 GENERIC_DEFERRED_PUSH(deferred_user_binds_list,                     DISPLAYLIST_USER_BINDS_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_input_port_controllers_list,      DISPLAYLIST_INPUT_PORT_CONTROLLERS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_accounts_list,                  DISPLAYLIST_ACCOUNTS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_driver_settings_list,           DISPLAYLIST_DRIVER_SETTINGS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_core_settings_list,             DISPLAYLIST_CORE_SETTINGS_LIST)
@@ -172,9 +176,15 @@ GENERIC_DEFERRED_PUSH(deferred_push_video_fullscreen_mode_settings_list,    DISP
 GENERIC_DEFERRED_PUSH(deferred_push_video_windowed_mode_settings_list,    DISPLAYLIST_VIDEO_WINDOWED_MODE_SETTINGS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_video_synchronization_settings_list,    DISPLAYLIST_VIDEO_SYNCHRONIZATION_SETTINGS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_video_output_settings_list,    DISPLAYLIST_VIDEO_OUTPUT_SETTINGS_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_video_threading_settings_list,  DISPLAYLIST_VIDEO_THREADING_SETTINGS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_video_scaling_settings_list,    DISPLAYLIST_VIDEO_SCALING_SETTINGS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_video_hdr_settings_list,        DISPLAYLIST_VIDEO_HDR_SETTINGS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_video_stereo_settings_list,     DISPLAYLIST_VIDEO_STEREO_SETTINGS_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_video_game_screens_settings_list, DISPLAYLIST_VIDEO_GAME_SCREENS_SETTINGS_LIST)
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+GENERIC_DEFERRED_PUSH(deferred_push_video_screen_settings_list,     DISPLAYLIST_VIDEO_SCREEN_SETTINGS_LIST)
+#endif
+GENERIC_DEFERRED_PUSH(deferred_push_video_headset_settings_list,    DISPLAYLIST_VIDEO_HEADSET_SETTINGS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_video_dlss_nr_settings_list,    DISPLAYLIST_VIDEO_DLSS_NR_SETTINGS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_crt_switchres_settings_list,    DISPLAYLIST_CRT_SWITCHRES_SETTINGS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_configuration_settings_list,    DISPLAYLIST_CONFIGURATION_SETTINGS_LIST)
@@ -228,8 +238,10 @@ GENERIC_DEFERRED_PUSH(deferred_push_user_settings_list,             DISPLAYLIST_
 GENERIC_DEFERRED_PUSH(deferred_push_directory_settings_list,        DISPLAYLIST_DIRECTORY_SETTINGS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_privacy_settings_list,          DISPLAYLIST_PRIVACY_SETTINGS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_midi_settings_list,             DISPLAYLIST_MIDI_SETTINGS_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_camera_settings_list,           DISPLAYLIST_CAMERA_SETTINGS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_audio_settings_list,            DISPLAYLIST_AUDIO_SETTINGS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_audio_output_settings_list,            DISPLAYLIST_AUDIO_OUTPUT_SETTINGS_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_audio_threading_settings_list,  DISPLAYLIST_AUDIO_THREADING_SETTINGS_LIST)
 #ifdef HAVE_MICROPHONE
 GENERIC_DEFERRED_PUSH(deferred_push_microphone_settings_list,       DISPLAYLIST_MICROPHONE_SETTINGS_LIST)
 #endif
@@ -252,6 +264,8 @@ GENERIC_DEFERRED_PUSH(deferred_push_playlist_settings_list,         DISPLAYLIST_
 GENERIC_DEFERRED_PUSH(deferred_push_playlist_manager_list,          DISPLAYLIST_PLAYLIST_MANAGER_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_playlist_manager_settings,      DISPLAYLIST_PLAYLIST_MANAGER_SETTINGS)
 GENERIC_DEFERRED_PUSH(deferred_push_input_retropad_binds_list,        DISPLAYLIST_INPUT_RETROPAD_BINDS_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_input_controllers_list,           DISPLAYLIST_INPUT_CONTROLLERS_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_input_headset_controls_list,      DISPLAYLIST_INPUT_HEADSET_CONTROLS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_input_hotkey_binds_list,        DISPLAYLIST_INPUT_HOTKEY_BINDS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_accounts_cheevos_list,          DISPLAYLIST_ACCOUNTS_CHEEVOS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_accounts_twitch_list,           DISPLAYLIST_ACCOUNTS_TWITCH_LIST)
@@ -264,6 +278,9 @@ GENERIC_DEFERRED_PUSH(deferred_push_core_list_deferred,             DISPLAYLIST_
 GENERIC_DEFERRED_PUSH(deferred_push_core_collection_list_deferred,  DISPLAYLIST_CORES_COLLECTION_SUPPORTED)
 GENERIC_DEFERRED_PUSH(deferred_push_menu_sounds_list,               DISPLAYLIST_MENU_SOUNDS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_rgui_theme_preset,              DISPLAYLIST_RGUI_THEME_PRESETS)
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+GENERIC_DEFERRED_PUSH(deferred_push_vulkan_driver,                  DISPLAYLIST_VULKAN_DRIVERS)
+#endif
 
 #ifdef HAVE_NETWORKING
 GENERIC_DEFERRED_PUSH(deferred_push_pl_thumbnails_updater_list,     DISPLAYLIST_PL_THUMBNAILS_UPDATER)
@@ -532,7 +549,7 @@ static int general_push(menu_displaylist_info_t *info,
       string_ext_list_merge_dedup(ext_filter, &_len, ext_size, "webm|mkv");
 #endif
 #ifdef HAVE_RMP4
-      string_ext_list_merge_dedup(ext_filter, &_len, ext_size, "mp4|m4v");
+      string_ext_list_merge_dedup(ext_filter, &_len, ext_size, "mp4|m4v|mov");
 #endif
    }
 #endif
@@ -551,6 +568,9 @@ static int general_push(menu_displaylist_info_t *info,
 #endif
 #ifdef HAVE_RTGA
       string_ext_list_merge_dedup(ext_filter, &_len, ext_size, "tga");
+#endif
+#ifdef HAVE_RGIF
+      string_ext_list_merge_dedup(ext_filter, &_len, ext_size, "gif");
 #endif
 #ifdef HAVE_RWEBP
       string_ext_list_merge_dedup(ext_filter, &_len, ext_size, "webp");
@@ -621,6 +641,8 @@ GENERIC_DEFERRED_PUSH_GENERAL(deferred_push_dropdown_box_list_input_device_type,
 GENERIC_DEFERRED_PUSH_GENERAL(deferred_push_dropdown_box_list_input_description, PUSH_DEFAULT, DISPLAYLIST_DROPDOWN_LIST_INPUT_DESCRIPTION)
 GENERIC_DEFERRED_PUSH_GENERAL(deferred_push_dropdown_box_list_input_description_kbd, PUSH_DEFAULT, DISPLAYLIST_DROPDOWN_LIST_INPUT_DESCRIPTION_KBD)
 GENERIC_DEFERRED_PUSH_GENERAL(deferred_push_dropdown_box_list_input_select_reserved_device, PUSH_DEFAULT, DISPLAYLIST_DROPDOWN_LIST_INPUT_SELECT_RESERVED_DEVICE)
+GENERIC_DEFERRED_PUSH_GENERAL(deferred_push_dropdown_box_list_input_plays_as, PUSH_DEFAULT, DISPLAYLIST_DROPDOWN_LIST_INPUT_PLAYS_AS)
+GENERIC_DEFERRED_PUSH_GENERAL(deferred_push_dropdown_box_list_input_plays_as_add, PUSH_DEFAULT, DISPLAYLIST_DROPDOWN_LIST_INPUT_PLAYS_AS_ADD)
 #ifdef ANDROID
 GENERIC_DEFERRED_PUSH_GENERAL(deferred_push_dropdown_box_list_input_select_physical_keyboard, PUSH_DEFAULT, DISPLAYLIST_DROPDOWN_LIST_INPUT_SELECT_PHYSICAL_KEYBOARD)
 #endif
@@ -673,6 +695,8 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
       {MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_INPUT_DESCRIPTION, deferred_push_dropdown_box_list_input_description},
       {MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_INPUT_DESCRIPTION_KBD, deferred_push_dropdown_box_list_input_description_kbd},
       {MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_INPUT_SELECT_RESERVED_DEVICE, deferred_push_dropdown_box_list_input_select_reserved_device},
+      {MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_INPUT_PLAYS_AS, deferred_push_dropdown_box_list_input_plays_as},
+      {MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_INPUT_PLAYS_AS_ADD, deferred_push_dropdown_box_list_input_plays_as_add},
 #ifdef ANDROID
       {MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_INPUT_SELECT_PHYSICAL_KEYBOARD, deferred_push_dropdown_box_list_input_select_physical_keyboard},
 #endif
@@ -735,6 +759,7 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
       {MENU_ENUM_LABEL_DEFERRED_DIRECTORY_SETTINGS_LIST, deferred_push_directory_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_PRIVACY_SETTINGS_LIST, deferred_push_privacy_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_MIDI_SETTINGS_LIST, deferred_push_midi_settings_list},
+      {MENU_ENUM_LABEL_DEFERRED_CAMERA_SETTINGS_LIST, deferred_push_camera_settings_list},
 #ifdef HAVE_NETWORKING
       {MENU_ENUM_LABEL_DEFERRED_CORE_CONTENT_DIRS_LIST, deferred_push_core_content_dirs_list},
       {MENU_ENUM_LABEL_DEFERRED_CORE_UPDATER_LIST, deferred_push_core_updater_list},
@@ -773,14 +798,21 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
       {MENU_ENUM_LABEL_DEFERRED_VIDEO_WINDOWED_MODE_SETTINGS_LIST, deferred_push_video_windowed_mode_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_VIDEO_SYNCHRONIZATION_SETTINGS_LIST, deferred_push_video_synchronization_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_VIDEO_OUTPUT_SETTINGS_LIST, deferred_push_video_output_settings_list},
+      {MENU_ENUM_LABEL_DEFERRED_VIDEO_THREADING_SETTINGS_LIST, deferred_push_video_threading_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_VIDEO_SCALING_SETTINGS_LIST, deferred_push_video_scaling_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_VIDEO_HDR_SETTINGS_LIST, deferred_push_video_hdr_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_VIDEO_STEREO_SETTINGS_LIST, deferred_push_video_stereo_settings_list},
+      {MENU_ENUM_LABEL_DEFERRED_VIDEO_GAME_SCREENS_SETTINGS_LIST, deferred_push_video_game_screens_settings_list},
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+      {MENU_ENUM_LABEL_DEFERRED_VIDEO_SCREEN_SETTINGS_LIST, deferred_push_video_screen_settings_list},
+#endif
+      {MENU_ENUM_LABEL_DEFERRED_VIDEO_HEADSET_SETTINGS_LIST, deferred_push_video_headset_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_VIDEO_DLSS_NR_SETTINGS_LIST, deferred_push_video_dlss_nr_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_CRT_SWITCHRES_SETTINGS_LIST, deferred_push_crt_switchres_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_AUDIO_SETTINGS_LIST, deferred_push_audio_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_AUDIO_SYNCHRONIZATION_SETTINGS_LIST, deferred_push_audio_synchronization_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_AUDIO_OUTPUT_SETTINGS_LIST, deferred_push_audio_output_settings_list},
+      {MENU_ENUM_LABEL_DEFERRED_AUDIO_THREADING_SETTINGS_LIST, deferred_push_audio_threading_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_AUDIO_MIXER_SETTINGS_LIST, deferred_push_audio_mixer_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_LATENCY_SETTINGS_LIST, deferred_push_latency_settings_list},
 #if  defined(HAVE_LIBNX)
@@ -804,7 +836,10 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
       {MENU_ENUM_LABEL_INFORMATION, deferred_push_information},
       {MENU_ENUM_LABEL_SHADER_OPTIONS, deferred_push_shader_options},
       {MENU_ENUM_LABEL_DEFERRED_USER_BINDS_LIST, deferred_user_binds_list},
+      {MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_CONTROLLERS_LIST, deferred_push_input_port_controllers_list},
       {MENU_ENUM_LABEL_DEFERRED_INPUT_RETROPAD_BINDS_LIST, deferred_push_input_retropad_binds_list},
+      {MENU_ENUM_LABEL_DEFERRED_INPUT_CONTROLLERS_LIST, deferred_push_input_controllers_list},
+      {MENU_ENUM_LABEL_DEFERRED_INPUT_HEADSET_CONTROLS_LIST, deferred_push_input_headset_controls_list},
       {MENU_ENUM_LABEL_DEFERRED_INPUT_HOTKEY_BINDS_LIST, deferred_push_input_hotkey_binds_list},
       {MENU_ENUM_LABEL_DEFERRED_QUICK_MENU_OVERRIDE_OPTIONS, deferred_push_quick_menu_override_options},
       {MENU_ENUM_LABEL_DEFERRED_ACCOUNTS_YOUTUBE_LIST, deferred_push_accounts_youtube_list},
@@ -824,6 +859,7 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
       {MENU_ENUM_LABEL_DEFERRED_PLAYLIST_MANAGER_LIST, deferred_push_playlist_manager_list},
       {MENU_ENUM_LABEL_DEFERRED_PLAYLIST_MANAGER_SETTINGS, deferred_push_playlist_manager_settings},
       {MENU_ENUM_LABEL_LOAD_CONTENT_LIST, deferred_push_load_content_list},
+      {MENU_ENUM_LABEL_DEFERRED_MANUAL_CONTENT_SCAN_DIR_LIST, deferred_push_manual_content_scan_dir_list},
       {MENU_ENUM_LABEL_DEFERRED_PLAYLIST_SETTINGS_LIST, deferred_push_playlist_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_DATABASE_MANAGER_LIST, deferred_push_database_manager_list_deferred},
       {MENU_ENUM_LABEL_CONFIGURATIONS, deferred_push_configurations},
@@ -852,11 +888,16 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
       {MENU_ENUM_LABEL_OZONE_FONT, deferred_push_ozone_font_path},
       {MENU_ENUM_LABEL_CHEAT_FILE_LOAD, deferred_push_cheat_file_load},
       {MENU_ENUM_LABEL_CHEAT_FILE_LOAD_APPEND, deferred_push_cheat_file_load_append},
+      {MENU_ENUM_LABEL_DEFERRED_CHEAT_FILE_LOAD_LIST, deferred_push_cheat_file_load_list},
+      {MENU_ENUM_LABEL_DEFERRED_CHEAT_FILE_LOAD_APPEND_LIST, deferred_push_cheat_file_load_append_list},
       {MENU_ENUM_LABEL_REMAP_FILE_LOAD, deferred_push_remap_file_load},
       {MENU_ENUM_LABEL_OVERRIDE_FILE_LOAD, deferred_push_override_file_load},
       {MENU_ENUM_LABEL_RECORD_CONFIG, deferred_push_record_configfile},
       {MENU_ENUM_LABEL_STREAM_CONFIG, deferred_push_stream_configfile},
       {MENU_ENUM_LABEL_RGUI_MENU_THEME_PRESET, deferred_push_rgui_theme_preset},
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+      {MENU_ENUM_LABEL_VIDEO_VULKAN_DRIVER_PATH, deferred_push_vulkan_driver},
+#endif
       {MENU_ENUM_LABEL_NETPLAY, deferred_push_netplay},
       {MENU_ENUM_LABEL_CONTENT_SETTINGS, deferred_push_content_settings},
       {MENU_ENUM_LABEL_ADD_CONTENT_LIST, deferred_push_add_content_list},
@@ -915,12 +956,14 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
       static const deferred_push_enum_map_t deferred_push_map[] = {
          { MENU_ENUM_LABEL_MAIN_MENU, deferred_main_menu_list },
          { MENU_ENUM_LABEL_DEFERRED_USER_BINDS_LIST, deferred_user_binds_list },
+         { MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_CONTROLLERS_LIST, deferred_push_input_port_controllers_list },
          { MENU_ENUM_LABEL_DEFERRED_ACCOUNTS_LIST, deferred_push_accounts_list },
          { MENU_ENUM_LABEL_DEFERRED_PLAYLIST_SETTINGS_LIST, deferred_push_playlist_settings_list },
          { MENU_ENUM_LABEL_DEFERRED_PLAYLIST_MANAGER_LIST, deferred_push_playlist_manager_list },
          { MENU_ENUM_LABEL_DEFERRED_PLAYLIST_MANAGER_SETTINGS, deferred_push_playlist_manager_settings },
          { MENU_ENUM_LABEL_DEFERRED_RECORDING_SETTINGS_LIST, deferred_push_recording_settings_list },
          { MENU_ENUM_LABEL_DEFERRED_INPUT_RETROPAD_BINDS_LIST, deferred_push_input_retropad_binds_list },
+         { MENU_ENUM_LABEL_DEFERRED_INPUT_CONTROLLERS_LIST, deferred_push_input_controllers_list },
          { MENU_ENUM_LABEL_DEFERRED_INPUT_HOTKEY_BINDS_LIST, deferred_push_input_hotkey_binds_list },
          { MENU_ENUM_LABEL_DEFERRED_ACCOUNTS_CHEEVOS_LIST, deferred_push_accounts_cheevos_list },
          { MENU_ENUM_LABEL_DEFERRED_ACCOUNTS_YOUTUBE_LIST, deferred_push_accounts_youtube_list },
@@ -935,11 +978,16 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
          { MENU_ENUM_LABEL_DATABASE_MANAGER_LIST, deferred_push_database_manager_list },
          { MENU_ENUM_LABEL_CHEAT_FILE_LOAD, deferred_push_cheat_file_load },
          { MENU_ENUM_LABEL_CHEAT_FILE_LOAD_APPEND, deferred_push_cheat_file_load_append },
+         { MENU_ENUM_LABEL_DEFERRED_CHEAT_FILE_LOAD_LIST, deferred_push_cheat_file_load_list },
+         { MENU_ENUM_LABEL_DEFERRED_CHEAT_FILE_LOAD_APPEND_LIST, deferred_push_cheat_file_load_append_list },
          { MENU_ENUM_LABEL_REMAP_FILE_LOAD, deferred_push_remap_file_load },
          { MENU_ENUM_LABEL_OVERRIDE_FILE_LOAD, deferred_push_override_file_load },
          { MENU_ENUM_LABEL_RECORD_CONFIG, deferred_push_record_configfile },
          { MENU_ENUM_LABEL_STREAM_CONFIG, deferred_push_stream_configfile },
          { MENU_ENUM_LABEL_RGUI_MENU_THEME_PRESET, deferred_push_rgui_theme_preset },
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+         { MENU_ENUM_LABEL_VIDEO_VULKAN_DRIVER_PATH, deferred_push_vulkan_driver },
+#endif
          { MENU_ENUM_LABEL_SHADER_OPTIONS, deferred_push_shader_options },
          { MENU_ENUM_LABEL_ONLINE_UPDATER, deferred_push_options },
          { MENU_ENUM_LABEL_NETPLAY, deferred_push_netplay },
@@ -948,6 +996,7 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
          { MENU_ENUM_LABEL_CONFIGURATIONS_LIST, deferred_push_configurations_list },
          { MENU_ENUM_LABEL_LOAD_CONTENT_LIST, deferred_push_load_content_list },
          { MENU_ENUM_LABEL_LOAD_CONTENT_SPECIAL, deferred_push_load_content_special },
+         { MENU_ENUM_LABEL_DEFERRED_MANUAL_CONTENT_SCAN_DIR_LIST, deferred_push_manual_content_scan_dir_list },
          { MENU_ENUM_LABEL_INFORMATION_LIST, deferred_push_information_list },
          { MENU_ENUM_LABEL_INFORMATION, deferred_push_information },
          { MENU_ENUM_LABEL_DEFERRED_CORE_LIST, deferred_push_core_list_deferred },
@@ -988,8 +1037,14 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
          { MENU_ENUM_LABEL_DEFERRED_VIDEO_WINDOWED_MODE_SETTINGS_LIST, deferred_push_video_windowed_mode_settings_list },
          { MENU_ENUM_LABEL_DEFERRED_VIDEO_SYNCHRONIZATION_SETTINGS_LIST, deferred_push_video_synchronization_settings_list },
          { MENU_ENUM_LABEL_DEFERRED_VIDEO_OUTPUT_SETTINGS_LIST, deferred_push_video_output_settings_list },
+         { MENU_ENUM_LABEL_DEFERRED_VIDEO_THREADING_SETTINGS_LIST, deferred_push_video_threading_settings_list },
          { MENU_ENUM_LABEL_DEFERRED_VIDEO_HDR_SETTINGS_LIST, deferred_push_video_hdr_settings_list },
          { MENU_ENUM_LABEL_DEFERRED_VIDEO_STEREO_SETTINGS_LIST, deferred_push_video_stereo_settings_list },
+         { MENU_ENUM_LABEL_DEFERRED_VIDEO_GAME_SCREENS_SETTINGS_LIST, deferred_push_video_game_screens_settings_list },
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+         { MENU_ENUM_LABEL_DEFERRED_VIDEO_SCREEN_SETTINGS_LIST, deferred_push_video_screen_settings_list },
+#endif
+         { MENU_ENUM_LABEL_DEFERRED_VIDEO_HEADSET_SETTINGS_LIST, deferred_push_video_headset_settings_list },
          { MENU_ENUM_LABEL_DEFERRED_VIDEO_DLSS_NR_SETTINGS_LIST, deferred_push_video_dlss_nr_settings_list },
          { MENU_ENUM_LABEL_DEFERRED_VIDEO_SCALING_SETTINGS_LIST, deferred_push_video_scaling_settings_list },
          { MENU_ENUM_LABEL_DEFERRED_CRT_SWITCHRES_SETTINGS_LIST, deferred_push_crt_switchres_settings_list },
@@ -1006,6 +1061,7 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
          { MENU_ENUM_LABEL_DEFERRED_ONSCREEN_DISPLAY_SETTINGS_LIST, deferred_push_onscreen_display_settings_list },
          { MENU_ENUM_LABEL_DEFERRED_AUDIO_SETTINGS_LIST, deferred_push_audio_settings_list },
          { MENU_ENUM_LABEL_DEFERRED_AUDIO_OUTPUT_SETTINGS_LIST, deferred_push_audio_output_settings_list },
+         { MENU_ENUM_LABEL_DEFERRED_AUDIO_THREADING_SETTINGS_LIST, deferred_push_audio_threading_settings_list },
          { MENU_ENUM_LABEL_DEFERRED_AUDIO_SYNCHRONIZATION_SETTINGS_LIST, deferred_push_audio_synchronization_settings_list },
          { MENU_ENUM_LABEL_DEFERRED_LATENCY_SETTINGS_LIST, deferred_push_latency_settings_list },
          { MENU_ENUM_LABEL_DEFERRED_CORE_SETTINGS_LIST, deferred_push_core_settings_list },

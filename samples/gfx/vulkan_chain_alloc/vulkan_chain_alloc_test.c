@@ -147,7 +147,8 @@ VkResult vulkan_allocate_cpu_write_memory(VkDevice device,
    return vkAllocateMemory(device, alloc, NULL, mem);
 }
 
-static void wait_submissions(void *handle) { (void)handle; }
+static unsigned submission_waits;
+static void wait_submissions(void *handle) { (void)handle; submission_waits++; }
 
 #define PASSES  3
 #define INDICES 3
@@ -478,25 +479,197 @@ static void test_history_spare(struct vulkan_filter_chain *chain)
          (unsigned)chain->common.num_original_history);
    if (chain->num_history == 3)
    {
-      chain->history_ring_index = 0;
       slang_chain_update_history_info(chain);
-      before = chain->history_ring_index;
-      /* What the frame's end writes: the slot before the newest. */
-      CHECK((before + chain->num_history - 1) % chain->num_history
-            != (before + 0) % chain->num_history
-            && (before + chain->num_history - 1) % chain->num_history
-            != (before + 1) % chain->num_history,
+      before = gfx_media_history_ring_target(&chain->history_ring, false);
+      CHECK(before != gfx_media_history_ring_get(&chain->history_ring, 0)
+            && before != gfx_media_history_ring_get(&chain->history_ring, 1),
             "the frame's end writes a slot the frame read");
       CHECK(chain->common.original_history[1].texture.image
             == chain->original_history[1]->image,
             "history 2 is not the ring's second slot");
+      gfx_media_history_ring_advance(&chain->history_ring, before);
+      gfx_media_history_ring_advance(&chain->history_ring, before);
+      gfx_media_history_ring_advance(&chain->history_ring, before);
+      slang_chain_update_history_info(chain);
+      before = gfx_media_history_ring_target(&chain->history_ring, false);
+      CHECK(before != gfx_media_history_ring_get(&chain->history_ring, 0)
+            && before != gfx_media_history_ring_get(&chain->history_ring, 1),
+            "an aliased history keeps replay's inputs immutable");
    }
    memset(&last->reflection, 0, sizeof(last->reflection));
+}
+
+/* The history copy: its source and region */
+static VkImage     copied_from;
+static VkImageCopy copied_region;
+static unsigned    copies;
+static void VKAPI_CALL mock_copy_image(VkCommandBuffer c, VkImage src,
+      VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout,
+      uint32_t n, const VkImageCopy *regions)
+{
+   (void)c; (void)src_layout; (void)dst; (void)dst_layout; (void)n;
+   copied_from   = src;
+   copied_region = regions[0];
+   copies++;
+}
+
+/* A frame read where it lies in a larger image keeps the chain reading
+ * it there with history too: the frame's end copies the history
+ * straight out of the frame's rectangle. A frame of its own is copied
+ * from its corner. */
+static void test_history_in_place(struct vulkan_filter_chain *chain)
+{
+   unsigned i;
+   vkCmdCopyImage = mock_copy_image;
+   chain->common.frame_rect = true;
+   for (i = 0; i < chain->pass_count; i++)
+      chain->passes[i]->frame_copy = false;
+   slang_chain_init_frame_in_place(chain);
+   CHECK(chain->num_history && vulkan_filter_chain_reads_in_place(chain),
+         "a chain with history reads frames where they lie");
+
+   memset(&chain->input_texture, 0, sizeof(chain->input_texture));
+   chain->input_texture.image       = (VkImage)(uintptr_t)0x2001;
+   chain->input_texture.layout      = VK_IMAGE_LAYOUT_GENERAL;
+   chain->input_texture.dims        = VIDEO_SCALE_PACK(64, 32);
+   chain->input_texture.padded_dims = VIDEO_SCALE_PACK(256, 128);
+   chain->input_texture.origin      = VIDEO_SCALE_PACK(16, 8);
+   chain->input_texture.format      = VK_FORMAT_R8G8B8A8_UNORM;
+   copies = 0;
+   slang_chain_update_history(chain, &chain->deferred_calls[0],
+         VK_NULL_HANDLE);
+   CHECK(copies == 1 && copied_from == (VkImage)(uintptr_t)0x2001,
+         "history: %u copies", copies);
+   CHECK(     copied_region.srcOffset.x == 16 && copied_region.srcOffset.y == 8
+         && copied_region.extent.width == 64 && copied_region.extent.height == 32
+         && !copied_region.dstOffset.x && !copied_region.dstOffset.y,
+         "history copied from (%d, %d), %ux%u",
+         copied_region.srcOffset.x, copied_region.srcOffset.y,
+         copied_region.extent.width, copied_region.extent.height);
+
+   chain->input_texture.padded_dims = 0;
+   chain->input_texture.origin      = 0;
+   slang_chain_update_history(chain, &chain->deferred_calls[0],
+         VK_NULL_HANDLE);
+   CHECK(copies == 2 && !copied_region.srcOffset.x && !copied_region.srcOffset.y,
+         "a frame of its own copied from (%d, %d)",
+         copied_region.srcOffset.x, copied_region.srcOffset.y);
+   chain->common.frame_rect = false;
+   slang_chain_init_frame_in_place(chain);
 }
 
 static bool chain_whole(const struct vulkan_filter_chain *chain)
 {
    return chain->pass_count == PASSES && chain->num_deferred == INDICES;
+}
+
+/* ---- A final pass's pipelines for other targets ---- */
+static VkRenderPass made_against;
+static int pipelines_made, pipelines_destroyed, modules_made;
+static bool fail_pipelines;
+
+static VkResult VKAPI_CALL mock_create_module(VkDevice d,
+      const VkShaderModuleCreateInfo *i, const VkAllocationCallbacks *a,
+      VkShaderModule *out)
+{
+   (void)d; (void)i; (void)a;
+   *out = (VkShaderModule)(uintptr_t)next_handle++;
+   modules_made++;
+   return VK_SUCCESS;
+}
+
+static void VKAPI_CALL mock_destroy_module(VkDevice d, VkShaderModule m,
+      const VkAllocationCallbacks *a)
+{ (void)d; (void)a; if (m) modules_made--; }
+
+static VkResult VKAPI_CALL mock_create_pipelines(VkDevice d,
+      VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo *i,
+      const VkAllocationCallbacks *a, VkPipeline *out)
+{
+   (void)d; (void)c; (void)a;
+   if (fail_pipelines || n != 1)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   made_against = i->renderPass;
+   *out = (VkPipeline)(uintptr_t)next_handle++;
+   pipelines_made++;
+   return VK_SUCCESS;
+}
+
+static void VKAPI_CALL mock_destroy_pipeline(VkDevice d, VkPipeline p,
+      const VkAllocationCallbacks *a)
+{ (void)d; (void)a; if (p) pipelines_destroyed++; }
+
+/* The final pass draws into another target's pass with a pipeline made
+ * against it once and kept, its own again for VK_NULL_HANDLE or the
+ * swapchain's; one that can't be made leaves its own; the pipelines go
+ * when forgotten or when the pass's own is made again */
+static void test_final_targets(struct vulkan_filter_chain *chain)
+{
+   struct slang_pass *last = chain->passes[PASSES - 1];
+   VkPipeline own          = (VkPipeline)(uintptr_t)0x9000;
+   VkPipeline made;
+   VkRenderPass own_pass   = (VkRenderPass)(uintptr_t)0x9100;
+   unsigned i;
+
+   vkCreateShaderModule      = mock_create_module;
+   vkDestroyShaderModule     = mock_destroy_module;
+   vkCreateGraphicsPipelines = mock_create_pipelines;
+   vkDestroyPipeline         = mock_destroy_pipeline;
+   pipelines_made = pipelines_destroyed = modules_made = 0;
+
+   last->final_pass            = true;
+   last->pipeline              = VK_NULL_HANDLE;
+   last->swapchain_render_pass = own_pass;
+   CHECK(!vulkan_filter_chain_set_final_target(chain,
+            (VkRenderPass)(uintptr_t)0x9200),
+         "a final pass with no pipeline yet takes no other target");
+   CHECK(vulkan_filter_chain_set_final_target(chain, VK_NULL_HANDLE),
+         "nor needs one for its own");
+   last->pipeline = own;
+
+   CHECK(vulkan_filter_chain_set_final_target(chain,
+            (VkRenderPass)(uintptr_t)0x9200), "another target");
+   made = last->draw_pipeline;
+   CHECK(pipelines_made == 1 && made != VK_NULL_HANDLE && made != own
+         && made_against == (VkRenderPass)(uintptr_t)0x9200
+         && modules_made == 0,
+         "one pipeline, against that target's pass, modules freed");
+   CHECK(vulkan_filter_chain_set_final_target(chain, VK_NULL_HANDLE)
+         && last->draw_pipeline == VK_NULL_HANDLE, "its own again");
+   CHECK(vulkan_filter_chain_set_final_target(chain,
+            (VkRenderPass)(uintptr_t)0x9200)
+         && last->draw_pipeline == made && pipelines_made == 1,
+         "the same target's pipeline kept");
+   CHECK(vulkan_filter_chain_set_final_target(chain, own_pass)
+         && last->draw_pipeline == VK_NULL_HANDLE && pipelines_made == 1,
+         "the swapchain's pass is its own");
+
+   fail_pipelines = true;
+   CHECK(!vulkan_filter_chain_set_final_target(chain,
+            (VkRenderPass)(uintptr_t)0x9300)
+         && last->draw_pipeline == VK_NULL_HANDLE,
+         "one that can't be made leaves its own");
+   fail_pipelines = false;
+   for (i = 0; i < 3; i++)
+      CHECK(vulkan_filter_chain_set_final_target(chain,
+               (VkRenderPass)(uintptr_t)(0x9400 + i)), "target %u", i);
+   CHECK(!vulkan_filter_chain_set_final_target(chain,
+            (VkRenderPass)(uintptr_t)0x9500)
+         && pipelines_made == SLANG_PASS_TARGETS,
+         "no more than SLANG_PASS_TARGETS");
+
+   vulkan_filter_chain_forget_final_targets(chain);
+   CHECK(pipelines_destroyed == SLANG_PASS_TARGETS
+         && last->draw_pipeline == VK_NULL_HANDLE,
+         "forgotten: each destroyed once");
+   CHECK(vulkan_filter_chain_set_final_target(chain,
+            (VkRenderPass)(uintptr_t)0x9200)
+         && pipelines_made == SLANG_PASS_TARGETS + 1,
+         "made again after");
+   slang_pass_free_targets(last);
+   CHECK(pipelines_destroyed == SLANG_PASS_TARGETS + 1,
+         "and destroyed with the pass's own");
+   last->pipeline = VK_NULL_HANDLE;
 }
 
 int main(void)
@@ -550,6 +723,20 @@ int main(void)
       live_objects = 0;
    }
 
+   /* A rejected private chain must not drain unrelated submitted frames. */
+   info.frame_planar = true;
+   k = submission_waits;
+   chain = slang_chain_new(&info);
+   CHECK(chain != NULL, "cold planar chain");
+   slang_chain_free(chain);
+   CHECK(submission_waits == k, "cold planar cleanup waited for submissions");
+   chain = slang_chain_new(&info);
+   CHECK(chain != NULL, "used planar chain");
+   if (chain) chain->commands_recorded = true;
+   slang_chain_free(chain);
+   CHECK(submission_waits == k + 1, "used planar cleanup skipped submission retirement");
+   info.frame_planar = false;
+
    test_discard_clears();
    chain = slang_chain_new(&info);
    CHECK(chain != NULL, "a chain");
@@ -558,6 +745,8 @@ int main(void)
       test_scanline_band(chain);
       test_replay(chain);
       test_history_spare(chain);
+      test_history_in_place(chain);
+      test_final_targets(chain);
       slang_chain_free(chain);
    }
 

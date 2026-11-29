@@ -30,6 +30,10 @@
 #include <sys/wait.h>
 
 #ifdef __linux__
+#include <sys/prctl.h>
+#ifndef PR_SET_TIMERSLACK
+#define PR_SET_TIMERSLACK 29
+#endif
 #include <linux/version.h>
 #endif
 
@@ -77,6 +81,12 @@
 #include <lists/file_list.h>
 #include <file/file_path.h>
 #include <streams/file_stream.h>
+/* Configure builds for desktop systems; a device firmware's bundle can
+ * be older than the built-in one, so its makefiles leave this off. */
+#if defined(HAVE_RETROSSL) && defined(HAVE_SYSTEM_CA) && !defined(ANDROID)
+#define UNIX_SYSTEM_CA
+#include <net/net_socket_ssl.h>
+#endif
 #include <string/stdstring.h>
 #include <queues/task_queue.h>
 #include <retro_timers.h>
@@ -105,6 +115,10 @@
 #include <formats/rjson.h>
 #endif
 
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+#include "../../gfx/common/vulkan_custom_driver.h"
+#endif
+
 #ifdef ANDROID
 static void frontend_unix_set_sustained_performance_mode(bool on);
 
@@ -130,6 +144,14 @@ enum platform_android_flags
 
 static char app_dir[DIR_MAX_LENGTH];
 static char apk_dir[DIR_MAX_LENGTH];
+/* Where cores may load from: dataDir and nativeLibraryDir, realpath'd */
+static char android_core_dirs[2][DIR_MAX_LENGTH];
+/* And any "<package>-" code folder of ours in the install folder:
+ * Play installs move the code folder mid-session. */
+static char android_install_dir[DIR_MAX_LENGTH];
+static char android_code_prefix[NAME_MAX_LENGTH];
+/* <dataDir>/cores, whatever DATADIR says */
+static char android_cores_dir[PATH_MAX_LENGTH];
 static char android_config_path[PATH_MAX_LENGTH];
 /* Set in android_app_create on the UI thread, so the
  * permissionsResolved upcall can reach the app state before the
@@ -168,6 +190,10 @@ static pid_t speak_stopping[NARRATOR_STOPPING_MAX];
  * between a handler and the thread it interrupted. Lock-free for int,
  * so usable in the handler. */
 static retro_atomic_int_t unix_sighandler_quit = RETRO_ATOMIC_INT_INITIALIZER(0);
+/* The signals alone: the window system's own quit requests also land in
+ * unix_sighandler_quit, and a video driver coming up clears those, but
+ * never a signal that arrived meanwhile. */
+static retro_atomic_int_t unix_sighandler_signals = RETRO_ATOMIC_INT_INITIALIZER(0);
 
 #ifndef ANDROID
 static enum frontend_fork unix_fork_mode = FRONTEND_FORK_NONE;
@@ -308,6 +334,70 @@ void android_second_display_request(unsigned ordinal, bool given_up)
          android_app->setSecondDisplay, (jint)ordinal, (jint)number);
 }
 
+bool android_second_surface_renew(int generation)
+{
+   JNIEnv *env;
+   struct android_app *android_app = (struct android_app*)g_android;
+
+   if (     !android_app || !android_app->renewSecondSurface
+         || !(env = jni_thread_getenv()))
+      return false;
+   CALL_VOID_METHOD_PARAM(env, android_app->activity->clazz,
+         android_app->renewSecondSurface, (jint)generation);
+   return true;
+}
+
+void android_blank_displays_request(const int *ids, unsigned count)
+{
+   JNIEnv *env;
+   jintArray array;
+   struct android_app *android_app = (struct android_app*)g_android;
+
+   if (!android_app || !android_app->setBlankDisplays)
+      return;
+   if (!(env = jni_thread_getenv()))
+      return;
+   /* Java keeps the array, so every call makes its own */
+   if (!(array = (*env)->NewIntArray(env, (jsize)count)))
+   {
+      JNI_EXCEPTION(env);
+      return;
+   }
+   if (count)
+      (*env)->SetIntArrayRegion(env, array, 0, (jsize)count,
+            (const jint*)ids);
+   CALL_VOID_METHOD_PARAM(env, android_app->activity->clazz,
+         android_app->setBlankDisplays, array);
+   (*env)->DeleteLocalRef(env, array);
+}
+
+void android_activity_move_request(int display_id, unsigned move)
+{
+   JNIEnv *env;
+   struct android_app *android_app = (struct android_app*)g_android;
+
+   if (!android_app)
+      return;
+   /* Not asked is a failure placement hears of on the next frame */
+   if (     !android_app->moveToDisplay
+         || display_id < 0
+         || !(env = jni_thread_getenv()))
+   {
+      retro_atomic_store_release_int(
+            &android_app->second_display.move_failed, (int)move);
+      return;
+   }
+   CALL_VOID_METHOD_PARAM(env, android_app->activity->clazz,
+         android_app->moveToDisplay, (jint)display_id, (jint)move);
+}
+
+unsigned android_activity_move_failed(void)
+{
+   struct android_app *android_app = (struct android_app*)g_android;
+   return android_app ? (unsigned)retro_atomic_exchange_int(
+         &android_app->second_display.move_failed, 0) : 0;
+}
+
 /* UI thread: the second display's window goes. Never waits for the
  * renderer: its own references keep the window alive, a frame still
  * drawing into it gets an error from the abandoned queue, and the
@@ -329,72 +419,92 @@ static void android_second_surface_term(struct android_app *android_app)
       android_app_write_cmd(android_app, APP_CMD_SECOND_WINDOW_CHANGED);
 }
 
-JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayController_nativeDisplaysChanged(
-      JNIEnv *env, jclass clazz, jintArray connections, jintArray flags,
-      jintArray widths, jintArray heights, jobjectArray names)
+/* Filled by SecondDisplayController on the UI thread just before the
+ * native call that names it and read in place during that call, so
+ * what it holds crosses JNI with nothing copied. The Java class's
+ * SHARED_ sizes follow this layout. */
+typedef struct android_second_shared
 {
-   video_window_display_t list[VIDEO_WINDOW_DISPLAYS_MAX];
-   jint conn[VIDEO_WINDOW_DISPLAYS_MAX];
-   jint bits[VIDEO_WINDOW_DISPLAYS_MAX];
-   jint w[VIDEO_WINDOW_DISPLAYS_MAX];
-   jint h[VIDEO_WINDOW_DISPLAYS_MAX];
-   jsize i, count;
-   struct android_app *android_app = g_android_early;
+   /* For each pointer: VIDEO_POS_PACK, then id << 1 | down */
+   int32_t touches[MAX_TOUCH * 2];
+   /* For each display: id, connection, ANDROID_DISPLAY_ flags, and
+    * VIDEO_SCALE_PACK of its size, 0 where unknown */
+   int32_t displays[VIDEO_WINDOW_DISPLAYS_MAX * 4];
+} android_second_shared_t;
 
-   if (     !android_app || !connections || !flags || !widths || !heights
-         || !names)
+static android_second_shared_t *android_second_shared = NULL;
+
+/* Element @i of @strings into @s, "" for none */
+static void android_jni_string_at(JNIEnv *env, jobjectArray strings,
+      jsize i, char *s, size_t len)
+{
+   jstring str = (jstring)(*env)->GetObjectArrayElement(env, strings, i);
+   s[0]        = '\0';
+   if (!str)
       return;
-   count = (*env)->GetArrayLength(env, connections);
+   {
+      const char *utf = (*env)->GetStringUTFChars(env, str, NULL);
+      if (utf)
+      {
+         strlcpy(s, utf, len);
+         (*env)->ReleaseStringUTFChars(env, str, utf);
+      }
+      else
+         JNI_EXCEPTION(env);
+   }
+   (*env)->DeleteLocalRef(env, str);
+}
+
+JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayController_nativeDisplaysChanged(
+      JNIEnv *env, jclass clazz, jint count, jobjectArray names,
+      jobjectArray models)
+{
+   jint i;
+   video_window_display_t *list;
+   struct android_app *android_app = g_android_early;
+   const android_second_shared_t *shared = android_second_shared;
+
+   if (!android_app || !shared || !names || !models)
+      return;
    if (count > VIDEO_WINDOW_DISPLAYS_MAX)
       count = VIDEO_WINDOW_DISPLAYS_MAX;
-   if (     (*env)->GetArrayLength(env, flags)   < count
-         || (*env)->GetArrayLength(env, widths)  < count
-         || (*env)->GetArrayLength(env, heights) < count
-         || (*env)->GetArrayLength(env, names)   < count)
-      return;
-   (*env)->GetIntArrayRegion(env, connections, 0, count, conn);
-   (*env)->GetIntArrayRegion(env, flags, 0, count, bits);
-   (*env)->GetIntArrayRegion(env, widths, 0, count, w);
-   (*env)->GetIntArrayRegion(env, heights, 0, count, h);
 
+   list = video_driver_lend_window_displays();
    for (i = 0; i < count; i++)
    {
       video_window_display_t *d = &list[i];
-      jstring name              = (jstring)
-         (*env)->GetObjectArrayElement(env, names, i);
+      const int32_t *fields     = &shared->displays[i * 4];
+      int32_t bits              = fields[2];
       memset(d, 0, sizeof(*d));
       d->ordinal    = (unsigned)i + 1;
-      d->connection = (conn[i] >= 0
-            && conn[i] <= VIDEO_WINDOW_CONNECTION_TRANSITIVE)
-         ? (unsigned)conn[i] : VIDEO_WINDOW_CONNECTION_UNKNOWN;
-      d->own        = (bits[i] & ANDROID_DISPLAY_OWN)      != 0;
-      d->valid      = (bits[i] & ANDROID_DISPLAY_VALID)    != 0;
-      d->on         = (bits[i] & ANDROID_DISPLAY_ON)       != 0;
-      d->is_private = (bits[i] & ANDROID_DISPLAY_PRIVATE)  != 0;
-      d->physical   = (bits[i] & ANDROID_DISPLAY_PHYSICAL) != 0;
-      d->dims       = (w[i] > 0 && h[i] > 0)
-         ? VIDEO_SCALE_PACK(w[i], h[i]) : 0;
-      if (name)
-      {
-         const char *utf = (*env)->GetStringUTFChars(env, name, NULL);
-         if (utf)
-         {
-            strlcpy(d->name, utf, sizeof(d->name));
-            (*env)->ReleaseStringUTFChars(env, name, utf);
-         }
-         else
-            JNI_EXCEPTION(env);
-         (*env)->DeleteLocalRef(env, name);
-      }
+      d->id         = fields[0];
+      d->connection = (fields[1] >= 0
+            && fields[1] <= VIDEO_WINDOW_CONNECTION_TRANSITIVE)
+         ? (unsigned)fields[1] : VIDEO_WINDOW_CONNECTION_UNKNOWN;
+      d->own        = (bits & ANDROID_DISPLAY_OWN)      != 0;
+      d->valid      = (bits & ANDROID_DISPLAY_VALID)    != 0;
+      d->on         = (bits & ANDROID_DISPLAY_ON)       != 0;
+      d->is_private = (bits & ANDROID_DISPLAY_PRIVATE)  != 0;
+      d->physical   = (bits & ANDROID_DISPLAY_PHYSICAL) != 0;
+      d->refused    = (bits & ANDROID_DISPLAY_REFUSED)  != 0;
+      d->is_default = (bits & ANDROID_DISPLAY_DEFAULT)  != 0;
+      d->type       = (bits & ANDROID_DISPLAY_EXTERNAL)
+         ? VIDEO_WINDOW_TYPE_EXTERNAL
+         : (bits & ANDROID_DISPLAY_INTERNAL)
+         ? VIDEO_WINDOW_TYPE_INTERNAL : VIDEO_WINDOW_TYPE_UNKNOWN;
+      d->dims       = (unsigned)fields[3];
+      android_jni_string_at(env, names, i, d->name, sizeof(d->name));
+      android_jni_string_at(env, models, i, d->model, sizeof(d->model));
    }
 
-   video_driver_publish_window_displays(list, (unsigned)count);
+   video_driver_publish_lent_window_displays(count < 0 ? 0 : (unsigned)count,
+         false);
    android_app_write_cmd(android_app, APP_CMD_SECOND_WINDOW_CHANGED);
 }
 
 JNIEXPORT jint JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayController_nativeSurfaceChanged(
       JNIEnv *env, jclass clazz, jobject surface, jint width, jint height,
-      jint request)
+      jint request, jfloat peak_nits)
 {
    ANativeWindow *window;
    struct android_second_surface *node;
@@ -440,6 +550,7 @@ JNIEXPORT jint JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayCon
    }
    node->window                       = window;
    node->dims                         = dims;
+   node->peak_nits                    = (float)peak_nits;
    node->generation                   = generation;
    node->request                      = (int)request;
    android_app->posted_second_window  = window;
@@ -471,122 +582,88 @@ static void android_second_wake(struct android_app *android_app)
       ALooper_wake(looper);
 }
 
-/* For each pointer of a touch on the second display. Downs and moves
- * keep room in the ring for every finger's up. */
-JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayController_nativeTouch(
-      JNIEnv *env, jclass clazz, jint pointer_id, jint x, jint y,
-      jboolean down, jint generation)
+/* A MotionEvent's pointers, read where Java wrote them: one crossing
+ * and one wake for the event, whatever its finger count. Downs and
+ * moves keep room in the ring for every finger's up. */
+JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayController_nativeTouches(
+      JNIEnv *env, jclass clazz, jint count, jint generation)
 {
    /* Ids whose last record written was a down; UI thread only */
    static uint32_t down_ids        = 0;
    android_second_touch_t touch;
-   uint32_t bit;
    size_t room;
+   jint i;
+   bool wrote                      = false;
    struct android_app *android_app = g_android_early;
+   const android_second_shared_t *shared = android_second_shared;
 
-   if (!android_app)
+   if (!android_app || !shared)
       return;
-#ifdef DEBUG_ANDROID_INPUT
-   RARCH_LOG("[RA Input] Second display touch id=%d x=%d y=%d down=%d"
-         " surface=%d\n", (int)pointer_id, (int)x, (int)y,
-         (int)(down != JNI_FALSE), (int)generation);
-#endif
-   /* MotionEvent ids are 0-31 */
-   if (pointer_id < 0 || pointer_id > 31)
-      return;
-   bit  = (uint32_t)1 << pointer_id;
+   if (count > MAX_TOUCH)
+      count = MAX_TOUCH;
    room = retro_spsc_write_avail(&android_app->second_display.touches);
-   if (down != JNI_FALSE)
+   for (i = 0; i < count; i++)
    {
-      if (room < (MAX_TOUCH + 1) * sizeof(touch))
-         return;
-      down_ids |= bit;
+      uint32_t bit;
+      int32_t word     = shared->touches[i * 2 + 1];
+      int32_t id       = word >> 1;
+      bool down        = (word & 1) != 0;
+#ifdef DEBUG_ANDROID_INPUT
+      RARCH_LOG("[RA Input] Second display touch id=%d pos=%08x down=%d"
+            " surface=%d\n", (int)id, (unsigned)shared->touches[i * 2],
+            (int)down, (int)generation);
+#endif
+      /* MotionEvent ids are 0-31 */
+      if (id < 0 || id > 31)
+         continue;
+      bit = (uint32_t)1 << id;
+      if (down)
+      {
+         if (room < (MAX_TOUCH + 1) * sizeof(touch))
+            continue;
+         down_ids |= bit;
+      }
+      else
+      {
+         if (!(down_ids & bit) || room < sizeof(touch))
+            continue;
+         down_ids &= ~bit;
+      }
+      touch.pointer_id = id;
+      touch.pos        = (uint32_t)shared->touches[i * 2];
+      touch.generation = generation;
+      touch.down       = down;
+      retro_spsc_write(&android_app->second_display.touches, &touch,
+            sizeof(touch));
+      room            -= sizeof(touch);
+      wrote            = true;
    }
-   else
-   {
-      if (!(down_ids & bit) || room < sizeof(touch))
-         return;
-      down_ids &= ~bit;
-   }
-   touch.pointer_id = pointer_id;
-   touch.x          = x;
-   touch.y          = y;
-   touch.generation = generation;
-   touch.down       = (down != JNI_FALSE);
-   retro_spsc_write(&android_app->second_display.touches, &touch,
-         sizeof(touch));
-   android_second_wake(android_app);
+   if (wrote)
+      android_second_wake(android_app);
 }
 
-/* A down or a move keeps room in the ring for ups */
-static void android_second_input_write(struct android_app *android_app,
-      const android_input_fields_t *in, bool up)
+/* The memory the two sides share, once per Activity; its new controller
+ * covers nothing yet */
+JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayController_nativeShare(
+      JNIEnv *env, jclass clazz, jobject buffer)
 {
-   retro_spsc_t *ring = &android_app->second_display.inputs;
-   size_t need        = up ? sizeof(*in)
-      : (ANDROID_SECOND_INPUT_UPS + 1) * sizeof(*in);
-
-   if (retro_spsc_write_avail(ring) < need)
-      return;
-   retro_spsc_write(ring, in, sizeof(*in));
-   android_second_wake(android_app);
+   if ((*env)->GetDirectBufferCapacity(env, buffer)
+         >= (jlong)sizeof(android_second_shared_t))
+      android_second_shared = (android_second_shared_t*)
+         (*env)->GetDirectBufferAddress(env, buffer);
+   video_driver_blank_unused_resend();
 }
 
-/* A key the second display's window received; @event_time is
- * KeyEvent.getEventTime(), milliseconds */
-JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayController_nativeKey(
-      JNIEnv *env, jclass clazz, jint device_id, jint source, jint action,
-      jint keycode, jint flags, jint meta_state, jlong event_time)
-{
-   android_input_fields_t key;
-   struct android_app *android_app = g_android_early;
-
-   if (!android_app)
-      return;
-   memset(&key, 0, sizeof(key));
-   key.event_time = (int64_t)event_time * 1000000;
-   key.type       = AINPUT_EVENT_TYPE_KEY;
-   key.device_id  = device_id;
-   key.source     = source;
-   key.action     = action;
-   key.keycode    = keycode;
-   key.flags      = flags;
-   key.meta_state = meta_state;
-   android_second_input_write(android_app, &key,
-         action == AKEY_EVENT_ACTION_UP);
-}
-
-/* A stick or hat move the second display's window received: the axes
- * in ANDROID_JOYSTICK_AXES' order */
-JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayController_nativeMotion(
-      JNIEnv *env, jclass clazz, jint device_id, jint source,
-      jfloatArray axes)
-{
-   android_input_fields_t move;
-   struct android_app *android_app = g_android_early;
-
-   if (     !android_app || !axes
-         || (*env)->GetArrayLength(env, axes) < ANDROID_JOYSTICK_AXES)
-      return;
-   memset(&move, 0, sizeof(move));
-   move.type      = AINPUT_EVENT_TYPE_MOTION;
-   move.device_id = device_id;
-   move.source    = source;
-   (*env)->GetFloatArrayRegion(env, axes, 0, ANDROID_JOYSTICK_AXES,
-         move.axes);
-   android_second_input_write(android_app, &move, false);
-}
-
-/* The second display's window gained or lost focus; Java also sends a
- * loss when it dismisses it */
-JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayController_nativeFocusChanged(
-      JNIEnv *env, jclass clazz, jboolean focused)
+/* Java could not start move @move, which
+ * android_activity_move_request() asked for */
+JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayController_nativeMoveFailed(
+      JNIEnv *env, jclass clazz, jint move)
 {
    struct android_app *android_app = g_android_early;
 
    if (android_app)
-      android_app_write_cmd(android_app, focused != JNI_FALSE
-            ? APP_CMD_SECOND_GAINED_FOCUS : APP_CMD_SECOND_LOST_FOCUS);
+      retro_atomic_store_release_int(
+            &android_app->second_display.move_failed, (int)move);
 }
 
 /* Upper bound on how long a lifecycle callback will block waiting for the
@@ -689,7 +766,6 @@ static void android_app_free(struct android_app* android_app)
          android_second_surface_free(node);
    }
    retro_spsc_free(&android_app->second_display.touches);
-   retro_spsc_free(&android_app->second_display.inputs);
    retro_spsc_free(&android_app->input_reader.events);
    retro_eventcount_free(&android_app->input_reader.room);
 
@@ -965,12 +1041,10 @@ static struct android_app* android_app_create(ANativeActivity* activity,
    android_app->msgread  = msgpipe[0];
    android_app->msgwrite = msgpipe[1];
 
-   /* A ring that cannot be made drops the second display's touches or
-    * keys; nothing else depends on them */
+   /* A ring that cannot be made drops the second display's touches;
+    * nothing else depends on them */
    retro_spsc_init(&android_app->second_display.touches,
          64 * sizeof(android_second_touch_t));
-   retro_spsc_init(&android_app->second_display.inputs,
-         ANDROID_SECOND_INPUTS * sizeof(android_input_fields_t));
 
    android_app->thread   = sthread_create(android_app_entry, android_app);
    /* NULL-check sthread_create: on OOM the thread won't be
@@ -985,7 +1059,6 @@ static struct android_app* android_app_create(ANativeActivity* activity,
       if (android_app->savedState)
          free(android_app->savedState);
       retro_spsc_free(&android_app->second_display.touches);
-      retro_spsc_free(&android_app->second_display.inputs);
       android_lifecycle_free(&android_app->lc);
       free(android_app);
       g_android_early = NULL;
@@ -1021,7 +1094,6 @@ static struct android_app* android_app_create(ANativeActivity* activity,
       if (android_app->savedState)
          free(android_app->savedState);
       retro_spsc_free(&android_app->second_display.touches);
-      retro_spsc_free(&android_app->second_display.inputs);
       android_lifecycle_free(&android_app->lc);
       free(android_app);
       g_android_early = NULL;
@@ -1443,9 +1515,48 @@ static bool android_env_file_path(JNIEnv *env, jobject file,
    return android_env_jstring_copy(env, jpath, buf, len);
 }
 
-/* getApplicationInfo().dataDir / .sourceDir for absent DATADIR / APK. */
+/* sourceDir is <install dir>/[~~X/]<package>-Y/base.apk. */
+static bool android_env_derive_install_dir(JNIEnv *env,
+      jobject appinfo, jclass appinfo_class)
+{
+   char *s;
+   size_t _len;
+   jfieldID fid = (*env)->GetFieldID(env, appinfo_class,
+         "packageName", "Ljava/lang/String;");
+   if (     android_env_exception(env, "ApplicationInfo.packageName")
+         || !android_env_jstring_copy(env,
+               (jstring)(*env)->GetObjectField(env, appinfo, fid),
+               android_code_prefix, sizeof(android_code_prefix)))
+      return false;
+   _len = strlcat(android_code_prefix, "-", sizeof(android_code_prefix));
+   if (_len >= sizeof(android_code_prefix))
+      return false;
+   fid = (*env)->GetFieldID(env, appinfo_class,
+         "sourceDir", "Ljava/lang/String;");
+   if (     android_env_exception(env, "ApplicationInfo.sourceDir")
+         || !android_env_jstring_copy(env,
+               (jstring)(*env)->GetObjectField(env, appinfo, fid),
+               android_install_dir, sizeof(android_install_dir))
+         || !path_resolve_realpath(android_install_dir,
+               sizeof(android_install_dir), true)
+         || !(s = strrchr(android_install_dir, '/')))
+      return false;
+   *s = '\0';
+   if (     !(s = strrchr(android_install_dir, '/'))
+         || strncmp(s + 1, android_code_prefix, _len))
+      return false;
+   *s = '\0';
+   if ((s = strrchr(android_install_dir, '/')) && s[1] == '~' && s[2] == '~')
+      *s = '\0';
+   return (*android_install_dir != '\0');
+}
+
+/* getApplicationInfo().dataDir / .sourceDir for absent DATADIR / APK,
+ * and the core folders, which no extra may move. */
 static void android_env_derive_application_info(JNIEnv *env, jobject activity)
 {
+   static const char *core_dir_fields[] = { "dataDir", "nativeLibraryDir" };
+   size_t i;
    jclass activity_class;
    jclass appinfo_class;
    jmethodID get_application_info;
@@ -1480,8 +1591,89 @@ static void android_env_derive_application_info(JNIEnv *env, jobject activity)
                (jstring)(*env)->GetObjectField(env, appinfo, fid),
                apk_dir, sizeof(apk_dir));
    }
+   for (i = 0; i < ARRAY_SIZE(android_core_dirs); i++)
+   {
+      jfieldID fid = (*env)->GetFieldID(env, appinfo_class,
+            core_dir_fields[i], "Ljava/lang/String;");
+      if (     android_env_exception(env, core_dir_fields[i])
+            || !android_env_jstring_copy(env,
+                  (jstring)(*env)->GetObjectField(env, appinfo, fid),
+                  android_core_dirs[i], sizeof(android_core_dirs[i]))
+            || !path_resolve_realpath(android_core_dirs[i],
+                  sizeof(android_core_dirs[i]), true))
+         *android_core_dirs[i] = '\0';
+      __android_log_print(ANDROID_LOG_INFO,
+         "RetroArch", "[ENV] Core folder: \"%s\".\n", android_core_dirs[i]);
+   }
+   *android_cores_dir = '\0';
+   if (*android_core_dirs[0])
+      fill_pathname_join_special(android_cores_dir, android_core_dirs[0],
+            "cores", sizeof(android_cores_dir));
+   if (!android_env_derive_install_dir(env, appinfo, appinfo_class))
+   {
+      *android_install_dir = '\0';
+      *android_code_prefix = '\0';
+      __android_log_print(ANDROID_LOG_INFO, "RetroArch",
+         "[ENV] Core folder: no install folder found.\n");
+   }
+   else
+      __android_log_print(ANDROID_LOG_INFO, "RetroArch",
+         "[ENV] Core folder: \"%s\" (%s*).\n",
+         android_install_dir, android_code_prefix);
    (*env)->DeleteLocalRef(env, appinfo_class);
    (*env)->DeleteLocalRef(env, appinfo);
+}
+
+static bool android_core_real_path_allowed(const char *real_path)
+{
+   const char *s;
+   size_t _len;
+   size_t i;
+
+   for (i = 0; i < ARRAY_SIZE(android_core_dirs); i++)
+   {
+      _len = strlen(android_core_dirs[i]);
+      if (     _len
+            && !strncmp(real_path, android_core_dirs[i], _len)
+            && real_path[_len] == '/')
+         return true;
+   }
+   /* <install dir>/[~~X/]<package>-Y/... */
+   _len = strlen(android_install_dir);
+   if (     !_len
+         || strncmp(real_path, android_install_dir, _len)
+         || real_path[_len] != '/')
+      return false;
+   s = real_path + _len + 1;
+   if (s[0] == '~' && s[1] == '~')
+   {
+      if (!(s = strchr(s, '/')))
+         return false;
+      s++;
+   }
+   _len = strlen(android_code_prefix);
+   return (!strncmp(s, android_code_prefix, _len)
+         && s[_len] != '/'
+         && strchr(s + _len, '/'));
+}
+
+bool android_core_path_resolve(const char *path, char *s, size_t len)
+{
+   if (     !path || !*path
+         || strlcpy(s, path, len) >= len
+         || !path_resolve_realpath(s, len, true)
+         || !android_core_real_path_allowed(s))
+   {
+      if (len)
+         *s = '\0';
+      return false;
+   }
+   return true;
+}
+
+const char *android_app_cores_dir(void)
+{
+   return *android_cores_dir ? android_cores_dir : NULL;
 }
 
 /* getPackageManager().getPackageInfo(getPackageName(), 0).versionCode. */
@@ -2992,6 +3184,26 @@ static void frontend_unix_get_env(int *argc,
          args->config_path = android_config_path;
    }
 
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+   /* Safe mode, from the "Safe start" launcher shortcut. */
+   CALL_OBJ_METHOD_PARAM(env, jstr, obj, android_app->getStringExtra,
+         (*env)->NewStringUTF(env, "VULKAN_DRIVER"));
+
+   {
+      bool safe_mode = false;
+      if (android_app->getStringExtra && jstr)
+      {
+         const char *argv = (*env)->GetStringUTFChars(env, jstr, 0);
+
+         safe_mode = string_is_equal(argv, "system");
+         __android_log_print(ANDROID_LOG_INFO,
+            "RetroArch", "[ENV] Vulkan driver: \"%s\".\n", argv);
+         (*env)->ReleaseStringUTFChars(env, jstr, argv);
+      }
+      vulkan_custom_driver_set_safe_mode(safe_mode);
+   }
+#endif
+
    /* Current IME. */
    CALL_OBJ_METHOD_PARAM(env, jstr, obj, android_app->getStringExtra,
          (*env)->NewStringUTF(env, "IME"));
@@ -3197,9 +3409,8 @@ static void frontend_unix_get_env(int *argc,
    /* Anything the intent did not supply is derived from the
     * application context, so a direct launch of the native activity
     * behaves like one through the Java launcher.  Extras always win:
-    * every derivation below runs only for a value still unset. */
-   if (!*app_dir || !*apk_dir)
-      android_env_derive_application_info(env, android_app->activity->clazz);
+    * a value an extra can set is derived only while it is still unset. */
+   android_env_derive_application_info(env, android_app->activity->clazz);
    if (!*internal_storage_path || !*internal_storage_app_path)
       android_env_derive_storage(env, android_app->activity->clazz);
    if (!*android_app->current_ime)
@@ -3281,6 +3492,9 @@ static void frontend_unix_get_env(int *argc,
             fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_DATABASE],
                   app_dir, "database/rdb",
                   sizeof(g_defaults.dirs[DEFAULT_DIR_DATABASE]));
+            fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_CHEATS],
+                  app_dir, "cheats",
+                  sizeof(g_defaults.dirs[DEFAULT_DIR_CHEATS]));
             fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_WALLPAPERS],
                   app_dir, "assets/wallpapers",
                   sizeof(g_defaults.dirs[DEFAULT_DIR_WALLPAPERS]));
@@ -3341,9 +3555,9 @@ static void frontend_unix_get_env(int *argc,
             fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_PLAYLIST],
                   parent_path, "playlists",
                   sizeof(g_defaults.dirs[DEFAULT_DIR_PLAYLIST]));
-            fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_CHEATS],
+            fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_CHEATS_USER],
                   parent_path, "cheats",
-                  sizeof(g_defaults.dirs[DEFAULT_DIR_CHEATS]));
+                  sizeof(g_defaults.dirs[DEFAULT_DIR_CHEATS_USER]));
 
             fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_CACHE],
                   parent_path, "temp",
@@ -3780,6 +3994,41 @@ static void frontend_unix_deinit(void *data)
 #endif
 }
 
+#ifdef UNIX_SYSTEM_CA
+/* The system's CA bundle as the TLS trust store, read before any
+ * network task starts: the file SSL_CERT_FILE names when it is set,
+ * otherwise the first bundle with usable roots where distributions
+ * keep one. With none, the built-in bundle stays. */
+static void frontend_unix_load_system_ca(void)
+{
+   static const char *const bundles[] = {
+      "/etc/ssl/certs/ca-certificates.crt",                /* Debian, Arch, Gentoo, Alpine */
+      "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", /* Fedora, RHEL */
+      "/etc/pki/tls/certs/ca-bundle.crt",                  /* older Fedora, RHEL */
+      "/etc/ssl/ca-bundle.pem",                            /* openSUSE */
+      "/etc/ssl/cert.pem",                                 /* OpenBSD, FreeBSD */
+      "/usr/local/share/certs/ca-root-nss.crt"             /* FreeBSD ca_root_nss */
+   };
+   const char *env = getenv("SSL_CERT_FILE");
+   size_t count    = ARRAY_SIZE(bundles);
+   size_t i;
+
+   if (env && *env)
+      count = 1;
+   for (i = 0; i < count; i++)
+   {
+      const char *path = (env && *env) ? env : bundles[i];
+      void *pem        = NULL;
+      int64_t pem_len  = 0;
+      /* the read buffer is handed over, decoded where it lies */
+      if (     filestream_read_file(path, &pem, &pem_len)
+            && ssl_socket_retro_adopt_trust_pem((char*)pem,
+               (size_t)pem_len, path) > 0)
+         break;
+   }
+}
+#endif
+
 static void frontend_unix_init(void *data)
 {
 #ifdef ANDROID
@@ -3936,6 +4185,16 @@ static void frontend_unix_init(void *data)
          "hideKeyboard", "()V");
    GET_METHOD_ID(env, android_app->setSecondDisplay, class,
          "setSecondDisplay", "(II)V");
+   GET_METHOD_ID(env, android_app->renewSecondSurface, class,
+         "renewSecondSurface", "(I)V");
+   GET_METHOD_ID(env, android_app->moveToDisplay, class,
+         "moveToDisplay", "(II)V");
+   GET_METHOD_ID(env, android_app->setBlankDisplays, class,
+         "setBlankDisplays", "([I)V");
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+   GET_METHOD_ID(env, android_app->addSafeStartShortcut, class,
+         "addSafeStartShortcut", "()V");
+#endif
 
    CALL_BOOLEAN_METHOD(env, android_app->is_play_store_build,
          android_app->activity->clazz, android_app->isPlayStoreBuild);
@@ -3977,6 +4236,16 @@ static void frontend_unix_init(void *data)
    /* Set automatic default values per device */
    if (device_is_xperia_play(device_model))
       g_platform_android_flags       |= PLAT_ANDROID_FLAG_XPERIA_PLAY_DEVICE;
+#endif
+#if defined(__linux__) && !defined(ANDROID)
+   /* The runloop's thread, and the threads it makes after this: a timed
+    * sleep returns when it was asked to, not up to the default 50 us of
+    * timer slack later. The frame limiter spins what its sleep leaves
+    * short of the deadline, so the slack was spun every frame. */
+   prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
+#endif
+#ifdef UNIX_SYSTEM_CA
+   frontend_unix_load_system_ca();
 #endif
 }
 
@@ -4348,6 +4617,31 @@ static bool frontend_unix_set_fork(enum frontend_fork fork_mode)
    return true;
 }
 
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && !defined(ANDROID)
+extern char **environ;
+
+/* environ with RETROARCH_VULKAN_DRIVER=system replacing any other value */
+static char **frontend_unix_safe_start_env(void)
+{
+   static char safe[] = "RETROARCH_VULKAN_DRIVER=system";
+   static const char key[] = "RETROARCH_VULKAN_DRIVER=";
+   size_t n = 0;
+   size_t i, j;
+   char **envp;
+
+   while (environ[n])
+      n++;
+   if (!(envp = (char**)malloc((n + 2) * sizeof(*envp))))
+      return NULL;
+   for (i = 0, j = 0; i < n; i++)
+      if (strncmp(environ[i], key, sizeof(key) - 1))
+         envp[j++] = environ[i];
+   envp[j++] = safe;
+   envp[j]   = NULL;
+   return envp;
+}
+#endif
+
 static void frontend_unix_exec(const char *path, bool should_load_content)
 {
    char *newargv[]    = { NULL, NULL };
@@ -4371,7 +4665,21 @@ static void frontend_unix_exec(const char *path, bool should_load_content)
 
    strlcpy(newargv[0], path, _len);
 
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && !defined(ANDROID)
+   /* Only argv[0] is passed on: carry safe start in the environment. */
+   if (vulkan_custom_driver_safe_mode())
+   {
+      char **envp = frontend_unix_safe_start_env();
+      if (envp)
+      {
+         execve(path, newargv, envp);
+         free(envp);
+      }
+   }
+#endif
    execv(path, newargv);
+   RARCH_ERR("Failed to exec \"%s\".\n", path);
+   free(newargv[0]);
 }
 
 static void frontend_unix_exitspawn(char *s, size_t len, char *args)
@@ -4403,6 +4711,7 @@ static void frontend_unix_sighandler(int sig)
    VALGRIND_PRINTF_BACKTRACE("SIGINT");
 #endif
    (void)sig;
+   retro_atomic_fetch_add_int(&unix_sighandler_signals, 1);
    quit = retro_atomic_fetch_add_int(&unix_sighandler_quit, 1) + 1;
    if (quit == 1)
    {
@@ -4443,7 +4752,13 @@ static void frontend_unix_set_signal_handler_state(int value)
 
 static void frontend_unix_destroy_signal_handler_state(void)
 {
-   retro_atomic_store_release_int(&unix_sighandler_quit, 0);
+   int signals;
+   /* again if a signal lands between the read and the store */
+   do
+   {
+      signals = retro_atomic_load_acquire_int(&unix_sighandler_signals);
+      retro_atomic_store_release_int(&unix_sighandler_quit, signals);
+   } while (retro_atomic_load_acquire_int(&unix_sighandler_signals) != signals);
 }
 
 #ifdef ANDROID

@@ -4,6 +4,7 @@ ROOT := ../../..
 COMMON := $(ROOT)/libretro-common
 TARGET := webm_player_test$(EXE)
 AUDIO ?= 1
+WMA ?= 1
 MP4 ?= 1
 THREADS ?= 1
 
@@ -17,7 +18,7 @@ SOURCES := webm_player_test.c \
  $(COMMON)/features/features_cpu.c \
  $(COMMON)/file/file_path.c \
  $(COMMON)/file/file_path_io.c \
- $(COMMON)/formats/data_transfer.c \
+ $(COMMON)/formats/data_transfer.c $(COMMON)/streams/data_transfer_file.c \
  $(COMMON)/formats/h264/rh264.c $(COMMON)/formats/h265/rh265.c \
  $(COMMON)/formats/audio_transfer.c \
  $(COMMON)/formats/image/image_yuv_blit.c \
@@ -53,6 +54,12 @@ ifeq ($(AUDIO),1)
 CFLAGS += -DHAVE_RAAC -DHAVE_ROPUS -DHAVE_RVORBIS
 SOURCES += $(COMMON)/formats/aac/raac.c \
  $(COMMON)/formats/opus/ropus.c $(COMMON)/formats/vorbis/rvorbis.c
+ifeq ($(WMA),1)
+CFLAGS += -DHAVE_RWMA
+SOURCES += $(COMMON)/formats/wma/rwma_pro.c \
+ $(COMMON)/formats/wma/rwma_standard.c $(COMMON)/formats/wma/rwma_stream.c \
+ $(COMMON)/audio/conversion/float_to_s16.c
+endif
 endif
 ifeq ($(THREADS),1)
 CFLAGS += -DHAVE_THREADS
@@ -70,6 +77,8 @@ OBJS := $(SAMPLE_OBJDIR)/webm_player_test.o \
 
 all: $(TARGET)
 
+$(call sample_objs,$(COMMON)/formats/wma/rwma_stream.o): $(COMMON)/formats/wma/rwma_xma_stream.h
+
 %.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -79,6 +88,18 @@ $(SAMPLE_OBJDIR)/%.o: $$(call sample_src,$$*).c
 
 $(TARGET): $(OBJS)
 	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
+ifeq ($(AUDIO)$(WMA),11)
+WMA_TARGET := wma_player_test$(EXE)
+else
+WMA_TARGET := wma_player_disabled_test$(EXE)
+endif
+WMA_OBJS := $(filter-out $(SAMPLE_OBJDIR)/webm_player_test.o,$(OBJS))
+$(WMA_TARGET): wma_player_test.c $(ROOT)/libretro-common/samples/formats/audio_transfer_wma/wma_fixture.h $(WMA_OBJS)
+	$(CC) $(CFLAGS) -o $@ wma_player_test.c $(WMA_OBJS) $(LDFLAGS) $(LDLIBS)
+
+check-wma: $(WMA_TARGET)
+	$(RUNNER) ./$(WMA_TARGET)
 
 ifeq ($(MP4),1)
 HW_TARGET := webm_hw_test$(EXE)
@@ -112,6 +133,13 @@ AUDIO_START_OBJS := $(call sample_objs,$(AUDIO_START_SOURCES:.c=.o))
 $(AUDIO_START_TARGET): webm_audio_start_test.c $(ROOT)/cores/libretro-media/media_core.c $(AUDIO_START_OBJS)
 	$(CC) $(CFLAGS) -o $@ webm_audio_start_test.c $(AUDIO_START_OBJS) $(LDFLAGS) $(LDLIBS)
 endif
+
+PLANES_TARGET := webm_planes_test$(EXE)
+PLANES_SOURCES := $(filter-out webm_player_test.c $(ROOT)/cores/libretro-media/media_core.c,$(SOURCES))
+PLANES_OBJS := $(call sample_objs,$(PLANES_SOURCES:.c=.o))
+
+$(PLANES_TARGET): webm_planes_test.c $(ROOT)/cores/libretro-media/media_core.c $(PLANES_OBJS)
+	$(CC) $(CFLAGS) -o $@ webm_planes_test.c $(PLANES_OBJS) $(LDFLAGS) $(LDLIBS)
 
 AV1_HW_TARGET := $(SAMPLE_OBJDIR)/webm_av1_hw_test$(EXE)
 AV1_HW_SOURCES := $(filter-out webm_player_test.c $(ROOT)/cores/libretro-media/media_core.c,$(SOURCES))
@@ -159,7 +187,7 @@ $(WEBM_SEEK_TARGET): webm_seek_test.c $(RESIDENCY_OBJS)
 
 ifeq ($(MP4),1)
 MP4_SEEK_TARGET := mp4_seek_test$(EXE)
-$(MP4_SEEK_TARGET): mp4_seek_test.c $(RESIDENCY_OBJS)
+$(MP4_SEEK_TARGET): mp4_seek_test.c ../../gfx/vulkan_video_caps/h264_wrap_data.h $(RESIDENCY_OBJS)
 	$(CC) $(CFLAGS) -o $@ $< $(RESIDENCY_OBJS) $(LDFLAGS) $(LDLIBS)
 endif
 
@@ -176,6 +204,14 @@ $(WEBM_SEEK_PREFIX_TARGET): webm_seek_test.c $(VP9_HW_OBJS)
 VP9_HW_TARGET := webm_vp9_hw_test$(EXE)
 $(VP9_HW_TARGET): webm_vp9_hw_test.c $(ROOT)/cores/libretro-media/media_core.c $(VP9_HW_OBJS)
 	$(CC) $(CFLAGS) -o $@ webm_vp9_hw_test.c $(VP9_HW_OBJS) $(LDFLAGS) $(LDLIBS)
+
+ifeq ($(MP4),1)
+MP4_PREFETCH_TARGET := mp4_hw_prefetch_test$(EXE)
+$(MP4_PREFETCH_TARGET): mp4_hw_prefetch_test.c webm_vp9_hw_test.c $(ROOT)/cores/libretro-media/media_core.c $(RESIDENCY_OBJS)
+	$(CC) $(CFLAGS) -o $@ mp4_hw_prefetch_test.c $(RESIDENCY_OBJS) $(LDFLAGS) $(LDLIBS)
+all: $(MP4_PREFETCH_TARGET)
+check: $(MP4_PREFETCH_TARGET)
+endif
 
 DEVICE_TARGET := webm_vp9_device_test$(EXE)
 ifeq ($(EXE),.exe)
@@ -196,7 +232,7 @@ $(DEVICE_TARGET): webm_vp9_device_test.c
 endif
 
 check: $(WEBM_TIMING_TARGET) $(VORBIS_SEEK_TARGET) $(OPUS_SEEK_TARGET) $(WEBM_SEEK_TARGET) $(MP4_SEEK_TARGET) $(TARGET) $(HW_TARGET) $(AV1_HW_TARGET) $(RESIDENCY_TARGET) $(VP9_HW_TARGET) $(DEVICE_TARGET) $(AUDIO_START_TARGET)
-check: $(PROGRESSIVE_GROUP_TARGET) $(TIMELINE_TARGET) $(VIDEO_TIMELINE_TARGET) $(VP8_REFERENCE_TARGET) $(WEBM_SEEK_PREFIX_TARGET)
+check: $(PROGRESSIVE_GROUP_TARGET) $(TIMELINE_TARGET) $(VIDEO_TIMELINE_TARGET) $(VP8_REFERENCE_TARGET) $(WEBM_SEEK_PREFIX_TARGET) $(PLANES_TARGET)
 	$(RUNNER) ./$(VP8_REFERENCE_TARGET) fixtures/vp8-refs.ivf fixtures/vp8-refs.yuv
 	$(RUNNER) ./$(VP8_REFERENCE_TARGET) fixtures/vp8-altref.ivf fixtures/vp8-altref.yuv
 	$(RUNNER) ./$(VP8_REFERENCE_TARGET) fixtures/vp8-resize.ivf fixtures/vp8-resize.yuv
@@ -218,7 +254,7 @@ ifeq ($(MP4),1)
 	$(RUNNER) ./$(TIMELINE_TARGET) fixtures/timeline-vorbis.mp4 0
 	$(RUNNER) ./$(TIMELINE_TARGET) fixtures/timeline-aac-0.mkv 0
 	$(RUNNER) ./$(TIMELINE_TARGET) fixtures/timeline-aac-1.mkv 48000
-	$(RUNNER) ./$(VIDEO_TIMELINE_TARGET) fixtures/video-timeline-0.mp4 fixtures/video-timeline-1.mp4
+	$(RUNNER) ./$(VIDEO_TIMELINE_TARGET) fixtures/video-timeline-0.mp4 fixtures/video-timeline-1.mp4 fixtures/h264-seek-aac.mp4 fixtures/hevc-seek-aac.mp4
 endif
 	$(RUNNER) ./$(VORBIS_SEEK_TARGET) fixtures/vp9-vorbis.webm fixtures/vp9-seek-vorbis.webm
 	$(RUNNER) ./$(OPUS_SEEK_TARGET) fixtures/vp8-opus.webm fixtures/vp8-seek-opus.webm
@@ -231,17 +267,27 @@ endif
 	$(RUNNER) ./$(RESIDENCY_TARGET)
 	$(RUNNER) ./$(TARGET) fixtures
 	$(RUNNER) ./$(AV1_HW_TARGET)
+	$(RUNNER) ./$(PLANES_TARGET) fixtures/vp8-opus.webm 0
+	$(RUNNER) ./$(PLANES_TARGET) fixtures/vp9-vorbis.webm 0
 ifeq ($(MP4)$(AUDIO),11)
 	$(RUNNER) ./$(AUDIO_START_TARGET) fixtures/hevc-audio-gap.mp4
 	$(RUNNER) ./$(AUDIO_START_TARGET) fixtures/hevc-opus-audio-gap.mp4
 	$(RUNNER) ./$(AUDIO_START_TARGET) fixtures/hevc-aac44-audio-gap.mp4 44100
 endif
 ifeq ($(MP4),1)
-	$(RUNNER) ./$(MP4_SEEK_TARGET) fixtures/h264-seek-aac.mp4 fixtures/hevc-seek-aac.mp4 fixtures/h264-long-seek.mp4
+	$(RUNNER) ./$(PLANES_TARGET) fixtures/h264-aac.mkv 0
+	$(RUNNER) ./$(PLANES_TARGET) fixtures/h264-aac.mp4 2
+	$(RUNNER) ./$(PLANES_TARGET) fixtures/hevc-aac.mp4 2
+	$(RUNNER) ./$(MP4_SEEK_TARGET) --profiles
+	$(RUNNER) ./$(MP4_SEEK_TARGET) fixtures/h264-seek-aac.mp4 fixtures/hevc-seek-aac.mp4 fixtures/h264-long-seek.mp4 fixtures/video-timeline-1.mp4
+	$(RUNNER) ./$(MP4_PREFETCH_TARGET)
 	$(RUNNER) ./$(HW_TARGET)
 endif
 
 clean:
+	rm -f mp4_hw_prefetch_test mp4_hw_prefetch_test.exe
+	rm -f webm_planes_test webm_planes_test.exe
+	rm -f wma_player_test wma_player_test.exe wma_player_disabled_test wma_player_disabled_test.exe
 	rm -f video_timeline_test video_timeline_test.exe
 	rm -f webm_audio_timeline_test webm_audio_timeline_test.exe
 	rm -f $(PROGRESSIVE_GROUP_TARGET)
@@ -256,4 +302,14 @@ clean:
 	rm -rf $(SAMPLE_OBJDIR)
 	rm -f webm_player_test.o $(TARGET) webm_hw_test webm_hw_test.exe webm_residency_test webm_residency_test.exe webm_vp9_hw_test webm_vp9_hw_test.exe webm_vp9_device_test webm_vp9_device_test.exe
 
-.PHONY: all check clean
+.PHONY: all check check-wma clean
+
+ifeq ($(MP4),1)
+fixtures/fragment-seek-ac3.mp4:
+	@mkdir -p fixtures
+	ffmpeg -v error -y -f lavfi -i testsrc2=size=64x64:rate=10 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 4 -c:v libx264 -preset ultrafast -profile:v baseline -g 10 -c:a ac3 -ac 2 -movflags empty_moov+delay_moov+default_base_moof -frag_duration 100000 $@
+fragment-seek-check: $(MP4_SEEK_TARGET) fixtures/fragment-seek-ac3.mp4
+	$(RUNNER) ./$(MP4_SEEK_TARGET) fixtures/fragment-seek-ac3.mp4
+check: fragment-seek-check
+.PHONY: fragment-seek-check
+endif

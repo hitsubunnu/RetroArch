@@ -106,6 +106,10 @@
 #define D3D8_ARGB4444_FORMAT D3DFMT_A4R4G4B4
 #endif
 
+#ifdef HAVE_THREADS
+#include "../common/cpu_menu_memory.h"
+#endif
+
 typedef struct d3d8_video
 {
    overlay_t *menu;
@@ -174,6 +178,9 @@ typedef struct d3d8_video
     * with a different `rgb32` value.  Defaults to false; the first
     * call will see a NULL tex and create one regardless. */
    bool menu_tex_rgb32;
+#ifdef HAVE_THREADS
+   gfx_cpu_menu_memory_t menu_mem;
+#endif
 
 #ifdef D3D8_VIEWS
    struct
@@ -1138,10 +1145,13 @@ static void gfx_display_d3d8_draw_pipeline(
    if (ca)
       draw->coords   = ca;
 
-   switch (draw->pipeline_id)
+   if (!draw->effect)
+      return;
+
+   switch ((((const gfx_display_effect_desc_t*)draw->effect)->flags
+            & GFX_EFFECT_MESH) ? 1 : 0)
    {
-      case VIDEO_SHADER_MENU:
-      case VIDEO_SHADER_MENU_2:
+      case 1:
          /* XMB ribbon: multiplicative blend so the ribbon mesh
           * darkens / tints whatever is behind it. Matches the
           * blend setup d3d10/d3d11 use for the ribbon pass. */
@@ -1153,10 +1163,7 @@ static void gfx_display_d3d8_draw_pipeline(
                D3DRS_ALPHABLENDENABLE, TRUE);
          break;
 
-      case VIDEO_SHADER_MENU_3:
-      case VIDEO_SHADER_MENU_4:
-      case VIDEO_SHADER_MENU_5:
-      case VIDEO_SHADER_MENU_6:
+      default:
          /* Snow / bokeh / snowflake: standard alpha blend. The
           * the effect geometry alone won't produce a particle effect
           * without the pixel shader, but at least the blend mode
@@ -1169,12 +1176,16 @@ static void gfx_display_d3d8_draw_pipeline(
          IDirect3DDevice8_SetRenderState(d3d->dev,
                D3DRS_ALPHABLENDENABLE, TRUE);
          break;
-
-      default:
-         /* Unknown pipeline ID — leave blend state alone and let
-          * the regular draw path render whatever was set up. */
-         break;
    }
+}
+
+/* Without shaders an effect is its geometry and its blend, which its
+ * description carries: the description is the program */
+static void *gfx_display_d3d8_effect_install(void *data,
+      const gfx_display_effect_desc_t *desc)
+{
+   (void)data;
+   return (void*)desc;
 }
 
 /* Soft scissor for D3D8.
@@ -1497,7 +1508,7 @@ static void d3d8_font_render_msg(
    float line_height;
    d3d8_font_t  *font  = (d3d8_font_t*)data;
    d3d8_video_t *d3d   = (d3d8_video_t*)userdata;
-   unsigned      width  = 0;
+   float         width  = 0.0f;
    unsigned      height = 0;
    /* Top-down ortho mapping x[0..1]→[-1..1], y[0..1]→[1..-1] so
     * (0,0) is the top-left corner.  D3D uses row-vector convention
@@ -1532,6 +1543,7 @@ static void d3d8_font_render_msg(
       return;
 
    font_driver_resolve_params(params, &rp);
+   width      = width / rp.x_scale;
    x          = rp.x;
    y          = rp.y;
    scale      = rp.scale;
@@ -2296,7 +2308,14 @@ static bool d3d8_initialize(d3d8_video_t *d3d, const video_info_t *info)
       }
 
 #ifdef HAVE_MENU
-      menu_driver_init(info->is_threaded);
+      /* With threaded video a restore runs on the video thread (the
+       * main thread forwards a nonblock change here), at the same time
+       * as the main thread's own menu_driver_init(): two menu inits
+       * building the settings list at once overran it. The menu is the
+       * main thread's, and the menu textures are managed, so they come
+       * through the reset without one. */
+      if (!info->is_threaded)
+         menu_driver_init(info->is_threaded);
 #endif
    }
 
@@ -2539,10 +2558,12 @@ static bool d3d8_init_internal(d3d8_video_t *d3d,
 
    windowed_full         = settings->bools.video_windowed_fullscreen;
 
-   full_x                = (windowed_full || VIDEO_SCALE_W(info->dims)  == 0) ?
-      (mon_rect.right  - mon_rect.left) : VIDEO_SCALE_W(info->dims);
-   full_y                = (windowed_full || VIDEO_SCALE_H(info->dims) == 0) ?
-      (mon_rect.bottom - mon_rect.top)  : VIDEO_SCALE_H(info->dims);
+   full_x                = (windowed_full || VIDEO_SCALE_W(info->dims)  == 0)
+      ? (unsigned)(mon_rect.right  - mon_rect.left)
+      : VIDEO_SCALE_W(info->dims);
+   full_y                = (windowed_full || VIDEO_SCALE_H(info->dims) == 0)
+      ? (unsigned)(mon_rect.bottom - mon_rect.top)
+      : VIDEO_SCALE_H(info->dims);
 #else
    {
       unsigned full_dims;
@@ -2679,6 +2700,21 @@ static void d3d8_free_overlays(d3d8_video_t *d3d)
 }
 #endif
 
+#ifdef HAVE_THREADS
+static void *d3d8_menu_mem_alloc(void *data, size_t size, uintptr_t *id)
+{
+   d3d8_video_t *vid = (d3d8_video_t*)data;
+   return gfx_cpu_menu_memory_alloc(vid ? &vid->menu_mem : NULL, size, id);
+}
+
+static void d3d8_menu_mem_free(void *data, uintptr_t id)
+{
+   d3d8_video_t *vid = (d3d8_video_t*)data;
+   if (vid)
+      gfx_cpu_menu_memory_free(&vid->menu_mem, id);
+}
+#endif
+
 static void d3d8_free(void *data)
 {
    d3d8_video_t   *d3d = (d3d8_video_t*)data;
@@ -2717,6 +2753,9 @@ static void d3d8_free(void *data)
 #ifndef _XBOX
    win32_monitor_from_window();
    win32_destroy_window();
+#endif
+#ifdef HAVE_THREADS
+   gfx_cpu_menu_memory_destroy(&d3d->menu_mem);
 #endif
    free(d3d);
 }
@@ -3306,7 +3345,8 @@ static void d3d8_views_menu_viewport(d3d8_video_t *d3d, unsigned dims)
 {
    struct video_viewport vp;
    D3DVIEWPORT8 out;
-   memset(&vp, 0, sizeof(vp));
+   vp.pos       = 0;
+   vp.dims      = 0;
    vp.full_dims = dims;
    video_driver_update_viewport(&vp, false, d3d->keep_aspect, true);
    out.X        = (VIDEO_POS_X(vp.pos) > 0) ? VIDEO_POS_X(vp.pos) : 0;
@@ -3434,7 +3474,9 @@ static bool d3d8_frame(void *data, const void *frame,
    unsigned frame_width = VIDEO_SCALE_W(dims);
    unsigned frame_height = VIDEO_SCALE_H(dims);
    D3DVIEWPORT8 screen_vp;
+#ifdef HAVE_OVERLAY
    unsigned i                          = 0;
+#endif
    d3d8_video_t *d3d                    = (d3d8_video_t*)data;
    unsigned width                      = VIDEO_SCALE_W(video_info->dims);
    unsigned height                     = VIDEO_SCALE_H(video_info->dims);
@@ -4188,14 +4230,38 @@ static const video_poke_interface_t d3d_poke_interface = {
    NULL, /* hw_ring_context_free */
    NULL, /* hw_ring_framebuffer */
    d3d8_update_texture,
-   d3d8_get_swap_interval_cap
-#ifdef D3D8_VIEWS
-   ,
+   d3d8_get_swap_interval_cap,
    NULL, /* texture_lend */
    NULL, /* texture_lend_ready */
    NULL, /* get_last_present_wait */
-   d3d8_set_view_count
+#ifdef D3D8_VIEWS
+   d3d8_set_view_count,
+#else
+   NULL, /* set_view_count */
 #endif
+   NULL, /* hw_context_destroying */
+   NULL, /* get_headset_refresh */
+   NULL, /* set_frame_format */
+   NULL, /* frame_mem_alloc */
+#ifdef HAVE_THREADS
+   gfx_cpu_menu_memory_ready,
+   d3d8_menu_mem_free,
+#else
+   NULL, /* frame_mem_ready */
+   NULL, /* frame_mem_free */
+#endif
+   NULL, /* get_device */
+   NULL, /* import_texture */
+   NULL, /* get_last_present_sync */
+   NULL, /* record_read */
+   NULL, /* import_movie_frame */
+   NULL, /* get_menu_framebuffer */
+#ifdef HAVE_THREADS
+   d3d8_menu_mem_alloc,
+#else
+   NULL, /* menu_mem_alloc */
+#endif
+   0 /* menu_mem_pitch_align */
 };
 
 static void d3d8_get_poke_interface(void *data,
@@ -4292,6 +4358,11 @@ gfx_display_ctx_driver_t gfx_display_ctx_d3d8 = {
    false,
    true,
    gfx_display_d3d8_scissor_begin,
-   gfx_display_d3d8_scissor_end
+   gfx_display_d3d8_scissor_end,
+   NULL,                                     /* mesh_draw */
+   NULL,                                     /* bloom_begin */
+   NULL,                                     /* bloom_end */
+   NULL,                                     /* bloom_composite */
+   gfx_display_d3d8_effect_install
 };
 

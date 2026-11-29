@@ -34,6 +34,18 @@
 
 #include "../video_driver.h"
 #include "gl_common.h"
+#if defined(HAVE_SHADERPIPELINE) && defined(HAVE_GLSL)
+#include "../drivers_shader/shader_glsl.h"
+#endif
+/* The menu effects: made from GLSL, or from Cg where the build has no
+ * GLSL or an effect's GLSL will not build */
+#if defined(HAVE_SHADERPIPELINE) && defined(HAVE_CG) && !defined(HAVE_OPENGLES)
+#define GL2_EFFECT_CG
+#include "../drivers_shader/shader_gl_cg.h"
+#endif
+#if defined(HAVE_SHADERPIPELINE) && (defined(HAVE_GLSL) || defined(GL2_EFFECT_CG))
+#define GL2_EFFECTS
+#endif
 
 /* A software core's frames sampled where it writes them, on KMS */
 #if defined(HAVE_KMS) && defined(HAVE_EGL) && !defined(HAVE_PSGL)
@@ -86,8 +98,6 @@ struct gl2_views_prog
 struct gl2_window
 {
    video_window_native_t native;
-   /* As last drawn and published */
-   video_views_layout_t  layout;
    /* Anaglyph and interlaced draw both eyes into it first */
    struct gl2_views_fbo  canvas;
    video_views_target_t  canvas_target;
@@ -149,6 +159,12 @@ enum gl2_flags
 
 struct gl2
 {
+   struct gl_media_shader *media_shader;
+   struct gl_media_pool *media_pool;
+   unsigned media_pool_capabilities;
+   uintptr_t media_last_texture;
+   uint64_t media_shader_frame;
+   bool media_shader_enabled;
    /* gfx_display meshes kept on the GPU, by mesh id: vertices, and
     * indices where the mesh has them. GL retires a deleted buffer once
     * nothing in flight reads it, so the one drawn longest ago simply
@@ -161,6 +177,24 @@ struct gl2
       uint32_t id;
    } meshes[8];
    uint64_t mesh_draws;
+#ifdef GL2_EFFECTS
+   /* The menu effects' programs, as installed: GLSL, or Cg when cg */
+   struct gl2_effect
+   {
+#ifdef HAVE_GLSL
+      gl_glsl_effect_t glsl;
+#endif
+#ifdef GL2_EFFECT_CG
+      gl_cg_effect_t cg;
+#endif
+      unsigned flags;
+      bool is_cg;
+   } effects[16];
+   unsigned effect_count;
+#endif
+#ifdef HAVE_GL_MENU_BLOOM
+   gl_menu_bloom_t *menu_bloom;
+#endif
    const shader_backend_t *shader;
    void *shader_data;
    void *renderchain_data;
@@ -265,6 +299,11 @@ struct gl2
 #endif
 #ifdef HAVE_GL_PLANAR
    gl_planar_t planar;
+   /* A movie frame shown in the core frame's place: converted from
+    * the media core's planes, drawn until a core frame comes */
+   GLuint movie_texture;
+   unsigned movie_dims;
+   bool movie_pending;  /* a frame imported since the last draw */
 #endif
    bool pbo_readback_valid[4];
    /* At init: textures take half floats (TEXTURE_GPU_FORMAT_RGBA16F) */
@@ -343,7 +382,13 @@ struct gl2
       /* Made for a software frame's view written straight in, as the
        * frame's textures are, not for a copy drawn into it */
       bool                  tex_written[RETRO_VIDEO_VIEWS_MAX][GL2_VIEWS_HISTORY];
+      /* Its min filter and wrap as last set, wrap in the high half; 0
+       * none yet */
+      unsigned              tex_params[RETRO_VIDEO_VIEWS_MAX][GL2_VIEWS_HISTORY];
       unsigned              head[RETRO_VIDEO_VIEWS_MAX];
+      /* A bit a view: written straight in this frame, which the screens'
+       * own windows then draw as they are */
+      unsigned              written;
       struct video_tex_info prev[RETRO_VIDEO_VIEWS_MAX][GL2_VIEWS_HISTORY];
       /* What a feedback pass drew for each view the frame before */
       struct gl2_views_fbo  feedback[RETRO_VIDEO_VIEWS_MAX];
@@ -367,6 +412,10 @@ struct gl2
       bool                  ui_pass;
       bool                  direct_seen;
       bool                  written_seen;
+      bool                  in_place_seen;
+      /* This view: the preset reads the frame where it lies, in this
+       * texture, not a copy; 0 for a copy */
+      GLuint                in_place_tex;
       /* Some copy or feedback target is held */
       bool                  copies;
       /* Each view's prev is filled */
@@ -382,6 +431,17 @@ struct gl2
       video_windows_held_t  held;
       /* gl2_frame()'s, for the preset's passes in them */
       unsigned              frame_count;
+      /* The UI layers drawn in another window, in one image, only
+       * while they cannot be drawn on that window's back buffer */
+      struct gl2_views_fbo  ui;
+      video_views_target_t  ui_target;
+      /* This frame: the window the UI is still to go in, 0 for none */
+      unsigned              ui_window;
+      /* This frame: the layers drawn straight on ui_window's back
+       * buffer, 0 when the image goes there; their size and message */
+      unsigned              ui_direct;
+      unsigned              ui_dims;
+      const char           *ui_msg;
    } windows;
 #endif
 

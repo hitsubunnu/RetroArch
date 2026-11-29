@@ -460,7 +460,7 @@ def main():
 
     # Interleaved blocks beyond the audio window's permanent head. The
     # padded video payload is only for demux/audio residency acceptance.
-    for codec in ['opus', 'vorbis']:
+    for codec in ['opus', 'vorbis', 'flac']:
         seed_path = j('audio_seek_' + codec + '_seed.webm')
         subprocess.check_call([
             'ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
@@ -468,10 +468,12 @@ def main():
             '-f', 'lavfi', '-i',
             'sine=frequency=440:sample_rate=48000:duration=4',
             '-ac', '2', '-c:v', 'libvpx-vp9', '-g', '12', '-auto-alt-ref', '0',
-            '-c:a', 'lib' + codec, seed_path])
+            '-c:a', codec if codec == 'flac' else 'lib' + codec,
+            '-f', 'matroska' if codec == 'flac' else 'webm', seed_path])
         pad_webm_audio(seed_path, j('audio_seek_' + codec + '_window.webm'))
         insert_void(seed_path, j('audio_group_' + codec + '.webm'),
-                    after_picture=13, in_group=True)
+                    after_picture=13, in_group=True,
+                    track=2 if codec == 'flac' else 1)
         os.unlink(seed_path)
 
     # Legal padding gaps both inside and beyond the permanent head. Noise
@@ -503,10 +505,17 @@ def main():
     audio_large_packet(j('trailing_small.mp4'), j('audio_large_packet.m4a'))
     audio_large_packet(j('trailing_small.mp4'), j('audio_seek_gap.m4a'),
                        32 * 1024 * 1024)
-    # trailing moov well past any plausible head
+    # trailing moov well past any plausible head. The picture loops; the
+    # sound is one track encoded whole, since a looped copy carries each
+    # loop's priming frame and, from ffmpeg 8, a timestamp gap at every
+    # seam, which a decode that honours timestamps fills and ffmpeg's
+    # raw decode, the audio oracle's reference, does not
     subprocess.check_call(['ffmpeg', '-v', 'error', '-y', '-stream_loop',
-                           '60', '-i', j('seed_4k.mp4'), '-c', 'copy',
-                           j('trailing_large.mp4')])
+                           '60', '-i', j('seed_4k.mp4'),
+                           '-f', 'lavfi', '-i', 'sine=f=440:r=48000',
+                           '-map', '0:v', '-map', '1:a', '-c:v', 'copy',
+                           '-c:a', 'aac', '-b:a', '64k', '-ac', '2',
+                           '-shortest', j('trailing_large.mp4')])
     # trailing moov at 7.28 GB, co64 offsets past 4 GiB
     trailing_padded(j('seed_4k.mp4'), j('trailing_huge.mp4'), BIG)
     # leading moov at 7.28 GB, media past 4 GiB

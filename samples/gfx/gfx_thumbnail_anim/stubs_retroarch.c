@@ -212,6 +212,9 @@ int  gt_content_loaded;
 bool runloop_is_content_switching(void) { return gt_content_switching != 0; }
 bool runloop_content_loaded(void)       { return gt_content_loaded    != 0; }
 void dir_set(int t, const char *p) { (void)t; (void)p; }
+/* The configured savestate folder the state preview starts from */
+static char gt_dir_savestate[1];
+char *dir_get_ptr(int t) { (void)t; return gt_dir_savestate; }
 void runloop_path_set_redirect(void *a, const char *b, const char *c)
 { (void)a; (void)b; (void)c; }
 const char *msg_hash_to_str(unsigned id) { (void)id; return ""; }
@@ -278,6 +281,15 @@ bool task_push_image_load_ex(const char *a, unsigned b, unsigned c,
  * gfx_display.h to name them drags in a video_driver.h that conflicts
  * with those declarations; C linkage does not carry parameter types,
  * so the symbol matches what gfx_thumbnail.c calls either way. */
+bool gfx_display_draw_media_shader(void *ctx,
+      void *userdata, uintptr_t texture, unsigned source_dims,
+      unsigned video_dims, unsigned pos, unsigned dims)
+{
+   (void)ctx; (void)userdata; (void)texture; (void)source_dims;
+   (void)video_dims; (void)pos; (void)dims;
+   return false;
+}
+
 void gfx_display_draw(void *dispctx, void *draw, void *data,
       unsigned video_dims)
 {
@@ -471,3 +483,6 @@ bool video_thread_lend_get(int idx, void **mem, size_t *pitch)
    (void)pitch;
    return false;
 }
+
+bool playlist_thumbnail_match_with_filename(void *playlist)
+{ (void)playlist; return false; }

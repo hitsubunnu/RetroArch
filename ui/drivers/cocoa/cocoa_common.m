@@ -36,6 +36,9 @@
 
 #include "cocoa_common.h"
 #include "apple_platform.h"
+#ifdef HAVE_IOS_MENU
+#include "../../ios/RetroArchMenuBridge.h"
+#endif
 #include "../ui_cocoa.h"
 #ifdef HAVE_RETROARCH_PLAYLIST_MANAGER
 #include "RetroArchPlaylistManager.h"
@@ -191,11 +194,15 @@ static void rarch_draw_observer(CFRunLoopObserverRef observer,
       ui_companion_driver_wimp_quit();
       ui_companion_driver_wimp_deinit();
       main_exit(NULL);
-      exit(0);
+      exit((retroarch_get_flags() & RARCH_FLAGS_QUIT_FAILURE) ? 1 : 0);
       return;
    }
 
    task_queue_check();
+
+#ifdef HAVE_IOS_MENU
+   ios_menu_update();
+#endif
 
 #ifdef HAVE_MIST
    steam_poll();
@@ -332,6 +339,10 @@ retro_time_t cocoa_last_vblank_time(void)
       exit(0);
       return;
    }
+
+#ifdef HAVE_IOS_MENU
+   ios_menu_update();
+#endif
 
 #if !TARGET_OS_TV
    if (runloop_get_flags() & RUNLOOP_FLAG_FASTMOTION)
@@ -821,18 +832,25 @@ retro_time_t cocoa_last_vblank_time(void)
          return;
 
       /* Check if we're in multitasking mode (Split View or Slide Over)
-       * by comparing our view size to the full screen size */
+       * by comparing our window size to the full screen size */
       RAScreen *screen     = (BRIDGE RAScreen*)cocoa_screen_get_chosen();
       if (!screen)
          return;
 
-      CGRect screenSize    = [screen bounds];
+      UIWindow *window     = self.view.window;
+      if (!window)
+         window = [[UIApplication sharedApplication] delegate].window;
+
+      CGRect screenBounds  = [screen bounds];
+      CGRect screenSize    = window ? window.bounds : screenBounds;
 
       if (ios_running_on_ipad())
       {
-         CGRect currentBounds = self.view.bounds;
-         bool isMultitasking  = (currentBounds.size.width < screenSize.size.width ||
-                                 currentBounds.size.height < screenSize.size.height);
+         /* Split View, Slide Over and Stage Manager make the window
+          * smaller than the screen; the view always fills its window,
+          * so it is the window that has to be compared. */
+         bool isMultitasking  = (screenSize.size.width  < screenBounds.size.width ||
+                                 screenSize.size.height < screenBounds.size.height);
 
          /* In multitasking mode, don't override the frame - let iOS handle it */
          if (isMultitasking)
@@ -846,7 +864,6 @@ retro_time_t cocoa_last_vblank_time(void)
       }
 
       /* Only apply safe area adjustments when in full screen mode */
-      UIWindow *window     = [[UIApplication sharedApplication] delegate].window;
       if (!window)
          return;
 
@@ -920,7 +937,14 @@ retro_time_t cocoa_last_vblank_time(void)
 
 - (void)viewWillLayoutSubviews
 {
+   [super viewWillLayoutSubviews];
    [self adjustViewFrameForSafeArea];
+}
+
+- (void)viewDidLayoutSubviews
+{
+   [super viewDidLayoutSubviews];
+   [[RetroArch_iOS get] layoutRenderView];
 #if defined(HAVE_OPENGL)
    /* Runs on the main thread; refresh the published backing size so a
     * threaded-video worker observes orientation/safe-area changes. Safe
@@ -2399,6 +2423,10 @@ bool cocoa_launch_game_by_filename(NSString *filename)
 
    RARCH_LOG("Found %zu compatible core(s) for '%s'\n", list_size, full_path);
 
+#ifdef HAVE_CORE_LOAD_CHECK
+   if (task_content_warning_waits(full_path))
+      return NO;
+#endif
    path_set(RARCH_PATH_CONTENT, full_path);
 
    /* Strategy 2a: Check if current core supports this content */

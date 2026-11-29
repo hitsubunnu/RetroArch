@@ -6,6 +6,7 @@
 #include <QColorDialog>
 #include <QComboBox>
 #include <QDialog>
+#include <QIcon>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -47,7 +48,10 @@ class QLabel;
 class QLayout;
 class QPaintEvent;
 class QResizeEvent;
+class QMoveEvent;
+class QShowEvent;
 class QVBoxLayout;
+class QDoubleSpinBox;
 /* Forward decls kept unconditional so that callers holding bare
  * pointers to these (e.g. ui_qt.h's QPointer<ShaderParamsDialog>
  * member) parse cleanly when HAVE_MENU is not defined. The full
@@ -55,6 +59,11 @@ class QVBoxLayout;
  * already gated as well. */
 class ShaderPass;
 class ShaderParamsDialog;
+
+/* A monochrome XMB asset tinted to the theme's text colour, as the
+ * Settings list and the Shortcuts dock draw them. */
+QIcon qt_monochrome_icon(const QString &path);
+QIcon qt_settings_category_icon(const QString &iconName);
 
 #ifdef HAVE_MENU
 class QWidget;
@@ -78,6 +87,7 @@ struct PlaylistEntry
    QString coreName;
    QString crc32;
    QString dbName;
+   QString thumbnailSystem; /* thumbnails/<system> folder */
    QString plName;
    QString plPath;
    unsigned index = 0;
@@ -100,6 +110,7 @@ public:
    void addUIntColorButton(const QString &title, msg_hash_enums r, msg_hash_enums g, msg_hash_enums b);
    void addUIntSpinBox(rarch_setting_t *setting);
    void addFloatSpinBox(rarch_setting_t *setting);
+   void addRefreshRateControl(rarch_setting_t *setting);
    void addCheckBox(rarch_setting_t *setting);
    void addUIntComboBox(rarch_setting_t *setting);
    bool addBindButton(rarch_setting_t *setting);
@@ -117,6 +128,17 @@ public:
 
       if (!setting)
          return false;
+
+      /* These two refresh-rate rows share a float target but have distinct
+       * semantics: one stages a manual value, the other applies the
+       * display-reported value through its action callback. */
+      if (setting->enum_idx == MENU_ENUM_LABEL_VIDEO_REFRESH_RATE)
+      {
+         this->addRefreshRateControl(setting);
+         return true;
+      }
+      if (setting->enum_idx == MENU_ENUM_LABEL_VIDEO_REFRESH_RATE_POLLED)
+         return this->addBindButton(setting);
 
       ui_type = (enum ui_setting_type)setting->ui_type;
 
@@ -195,6 +217,17 @@ public:
       if (!setting)
          return false;
 
+      if (setting->enum_idx == MENU_ENUM_LABEL_VIDEO_REFRESH_RATE)
+      {
+         this->addRefreshRateControl(setting);
+         return true;
+      }
+      if (setting->enum_idx == MENU_ENUM_LABEL_VIDEO_REFRESH_RATE_POLLED)
+      {
+         this->addBindButton(setting);
+         return true;
+      }
+
       ui_type = (enum ui_setting_type)setting->ui_type;
 
       switch (ui_type)
@@ -265,6 +298,7 @@ private:
    void addUIntSpinBox(rarch_setting_t *setting);
    void addUIntComboBox(rarch_setting_t *setting);
    void addFloatSpinBox(rarch_setting_t *setting);
+   void addRefreshRateControl(rarch_setting_t *setting);
    void addFileSelector(rarch_setting_t *setting);
    void addDirectorySelector(rarch_setting_t *setting);
    void addFloatSliderAndSpinBox(rarch_setting_t *setting);
@@ -436,6 +470,25 @@ private:
    rarch_setting_t *m_setting;
 };
 
+/* Manual refresh-rate editor. Values are staged locally and only applied
+ * when the user presses Set; this keeps it independent from the polled-rate
+ * action even though both settings reference the same float target. */
+class RefreshRateControl : public QWidget
+{
+public:
+   RefreshRateControl(rarch_setting_t *setting, QWidget *parent = 0);
+protected:
+   void paintEvent(QPaintEvent *event) override;
+private:
+   void syncValue();
+   rarch_setting_t *m_setting;
+   QSlider *m_slider;
+   QDoubleSpinBox *m_spinBox;
+   int m_scale;
+   float m_synced;
+   bool m_dirty;
+};
+
 class FloatSpinBox : public QDoubleSpinBox
 {
    Q_OBJECT
@@ -539,16 +592,34 @@ private:
    FloatSpinBox *m_spinBox;
 };
 
+/* A bind: clicked, the menu captures it, and the keys pressed here
+ * meanwhile are handed to that capture. */
 class BindButton : public QPushButton
 {
    Q_OBJECT
 public:
    BindButton(rarch_setting_t *setting, QWidget *parent = 0);
    BindButton(msg_hash_enums enum_idx, QWidget *parent = 0);
+   ~BindButton();
+   /* Once a frame: ends the capture under way once the menu has. */
+   static void captureIterate(void);
+public slots:
+   void setDefault(void);
+   void clear(void);
+protected:
+   bool event(QEvent *event);
 private slots:
    void onClicked(bool checked);
 private:
+   void refresh(void);
+   void captureEnd(void);
    rarch_setting_t *m_setting;
+   /* the button capturing, frames waited for the menu to start it,
+    * whether it has, and whether the click opened the menu for it */
+   static BindButton *s_capture;
+   static unsigned s_captureWait;
+   static bool s_captureSeen;
+   static bool s_captureMenu;
 };
 
 class ColorButton : public QToolButton
@@ -732,6 +803,63 @@ private:
    QLineEdit *m_edit;
 };
 
+/* The loaded core's controls, as the Quick Menu's Port Controls has
+ * them: a port's mapped port, device type and analog to digital mode,
+ * then the inputs, each set by pressing the controller button for it
+ * (a keyboard device's by picking its key), and the remap files. */
+class ControlsDialog : public QDialog
+{
+   Q_OBJECT
+public:
+   ControlsDialog(QWidget *parent = 0);
+   ~ControlsDialog();
+   /* Once a frame: the capture of a controller button under way. */
+   static void detectIterate(void);
+public slots:
+   void reload();
+   void onPortChanged(int index);
+   void onMappedPortChanged(int index);
+   void onDeviceChanged(int index);
+   void onDetectClicked();
+   void onClearClicked();
+   void onDefaultClicked();
+   void onKeyClearClicked();
+   void onSettingsClicked();
+   void onManageClicked();
+protected:
+   void hideEvent(QHideEvent *event);
+   void changeEvent(QEvent *event);
+   void showEvent(QShowEvent *event);
+   void resizeEvent(QResizeEvent *event);
+   void moveEvent(QMoveEvent *event);
+private:
+   void buildLayout();
+   void refreshRows();
+   void buildSettingsPage(QVBoxLayout *layout);
+   void stopDetection();
+   static ControlsDialog *s_detect;
+   QScrollArea *m_scrollArea;
+   /* the active remap file's line; what the rows were built for: the
+    * core, the port's mapped port and that port's device type */
+   QPointer<QLabel> m_remapLabel;
+   const char *m_builtCore;
+   unsigned m_builtPort;
+   unsigned m_builtDevice;
+   /* the input being set (a core input, or a keyboard device's key),
+    * by whose button, from which user; the button found and whether
+    * all had been let go first */
+   QPointer<QPushButton> m_detectButton;
+   unsigned m_selectedUser;
+   unsigned m_detectDescriptor;
+   unsigned m_detectUser;
+   int m_detectFound;
+   bool m_settingsPage;
+   bool m_detectReleased;
+   bool m_detectKeyboard;
+   /* sized to what it shows once, the first time it is opened */
+   bool m_sized;
+};
+
 class CoreOptionsDialog : public QDialog
 {
    Q_OBJECT
@@ -756,6 +884,8 @@ private:
    QPointer<QScrollArea> m_scrollArea;
 protected:
    void closeEvent(QCloseEvent *event);
+   void showEvent(QShowEvent *event);
+   void moveEvent(QMoveEvent *event);
    void resizeEvent(QResizeEvent *event);
    void paintEvent(QPaintEvent *event);
 };
@@ -840,6 +970,8 @@ private:
    QAction *removeGamePresetAction;
 protected:
    void closeEvent(QCloseEvent *event);
+   void showEvent(QShowEvent *event);
+   void moveEvent(QMoveEvent *event);
    void resizeEvent(QResizeEvent *event);
    void paintEvent(QPaintEvent *event);
 };
@@ -891,6 +1023,20 @@ public:
 public slots:
    void showDialog();
    void hideDialog();
+#ifdef HAVE_MENU
+   QListWidget *categoryListWidget() const;
+   QWidget *categoryPagesWidget() const;
+   void loadCategory(int index);
+   void applyCurrentCategory();
+   QString shortcutId(int categoryIndex, int pageIndex) const;
+   QString shortcutLabel(const QString &id) const;
+   QIcon shortcutIcon(const QString &id) const;
+   void activateShortcut(const QString &id);
+signals:
+   void pinShortcutRequested(const QString &id);
+private slots:
+   void onCategoryContextMenuRequested(const QPoint &pos);
+#endif
 private slots:
    void onRejected();
 protected:
@@ -908,6 +1054,9 @@ private:
    QVector<OptionsCategory*> m_categoryList;
    QListWidget *m_optionsList;
    QStackedLayout *m_optionsStack;
+   QWidget *m_categoryPagesWidget;
+   QLabel *m_headerLabel;
+   int m_currentCategoryIndex;
 #else
    ViewOptionsWidget *m_viewOptionsWidget;
 #endif
@@ -1046,6 +1195,14 @@ public:
    QVector<OptionsPage*> pages();
 };
 
+class DriversPage : public OptionsPage
+{
+   Q_OBJECT
+public:
+   DriversPage(QObject *parent = nullptr);
+   QWidget *widget();
+};
+
 /***********************************************************
    AI Service
 ************************************************************/
@@ -1099,19 +1256,9 @@ public:
 private slots:
    void onResolutionComboIndexChanged(const QString& value);
    void onResolutionComboIndexChanged(int index);
-private:
-   QComboBox *m_resolutionCombo;
-};
-
-class CrtSwitchresPage : public OptionsPage
-{
-   Q_OBJECT
-public:
-   CrtSwitchresPage(QObject *parent = nullptr);
-   QWidget *widget();
-private slots:
    void onCrtSuperResolutionComboIndexChanged(int index);
 private:
+   QComboBox *m_resolutionCombo;
    QComboBox *m_crtSuperResolutionCombo;
 };
 
@@ -1434,6 +1581,38 @@ class DirectoryCategory : public OptionsCategory
 public:
    DirectoryCategory(QWidget *parent);
    QVector<OptionsPage*> pages();
+};
+
+/************************************************************
+   Information
+************************************************************/
+class InformationPage;
+
+class InformationCategory : public OptionsCategory
+{
+public:
+   InformationCategory(QWidget *parent);
+   QVector<OptionsPage*> pages();
+   void load();
+
+private:
+   InformationPage *m_page;
+};
+
+class InformationPage : public OptionsPage
+{
+public:
+   InformationPage(QObject *parent = nullptr);
+   QWidget *widget();
+   void load();
+
+private:
+   QWidget *m_widget;
+   QGroupBox *m_systemGroup;
+   QGroupBox *m_aboutGroup;
+   QGroupBox *m_displayGroup;
+   QGroupBox *m_inputGroup;
+   QGroupBox *m_networkGroup;
 };
 
 static inline QWidget *create_widget(enum menu_displaylist_ctl_state name)

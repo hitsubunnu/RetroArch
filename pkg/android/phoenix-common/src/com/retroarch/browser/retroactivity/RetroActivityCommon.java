@@ -1618,7 +1618,6 @@ public class RetroActivityCommon extends NativeActivity
     return display;
   }
 
-  @SuppressWarnings("deprecation")
   /**
    * The display's peak luminance in nits, as its HDR capabilities
    * report it (API 24); 0 where the display reports none or is not HDR.
@@ -1632,12 +1631,7 @@ public class RetroActivityCommon extends NativeActivity
       if (display == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N)
         return 0.0f;
 
-      Display.HdrCapabilities caps = display.getHdrCapabilities();
-      if (caps == null || caps.getSupportedHdrTypes().length == 0)
-        return 0.0f;
-
-      float peak = caps.getDesiredMaxLuminance();
-      return (Float.isNaN(peak) || peak <= 0.0f) ? 0.0f : peak;
+      return SecondDisplayController.peakNits(display);
     }
     catch (Exception e)
     {
@@ -1846,11 +1840,6 @@ public class RetroActivityCommon extends NativeActivity
   private boolean  keyboardActive;
   private boolean  keyboardSuppressWatcher;
 
-  /* Read by SecondDisplayController on the UI thread */
-  boolean isKeyboardActive() {
-    return keyboardActive;
-  }
-
   /**
    * Raises the native system keyboard for menu text entry.
    *
@@ -1950,6 +1939,48 @@ public class RetroActivityCommon extends NativeActivity
   }
 
   /**
+   * Replaces the second display's surface of generation with a new one.
+   * Called from native code on any thread; posts to the UI thread and
+   * returns.
+   */
+  public void renewSecondSurface(final int generation) {
+    runOnUiThread(new Runnable() {
+      @Override public void run() {
+        if (secondDisplay != null)
+          secondDisplay.renew(generation);
+      }
+    });
+  }
+
+  /**
+   * Covers the displays whose ids are in ids with black, and uncovers
+   * the rest. Called from native code on any thread; posts to the UI
+   * thread and returns.
+   */
+  public void setBlankDisplays(final int[] ids) {
+    runOnUiThread(new Runnable() {
+      @Override public void run() {
+        if (secondDisplay != null)
+          secondDisplay.blank(ids);
+      }
+    });
+  }
+
+  /**
+   * Moves this Activity onto the display whose id is displayId; move
+   * numbers the move. Called from native code on any thread; posts to
+   * the UI thread and returns.
+   */
+  public void moveToDisplay(final int displayId, final int move) {
+    runOnUiThread(new Runnable() {
+      @Override public void run() {
+        if (secondDisplay != null)
+          secondDisplay.moveTo(displayId, move);
+      }
+    });
+  }
+
+  /**
    * Dismisses the system keyboard.
    *
    * Called from native code and after the user confirms or cancels.
@@ -1970,12 +2001,22 @@ public class RetroActivityCommon extends NativeActivity
     });
   }
 
-  /* On a one-focus system the IME refuses the field while the second
-   * display's window holds the focus; it serves the field again only
-   * after this returns */
+  @TargetApi(29)
+  @Override
+  public void onTopResumedActivityChanged(boolean top) {
+    super.onTopResumedActivityChanged(top);
+    if (secondDisplay != null)
+      secondDisplay.onTopResumedChanged(top);
+  }
+
+  /* On a one-focus system the IME refuses the field while another
+   * window holds the focus; it serves the field again only after this
+   * returns */
   @Override
   public void onWindowFocusChanged(boolean hasFocus) {
     super.onWindowFocusChanged(hasFocus);
+    if (secondDisplay != null)
+      secondDisplay.onFocusChanged(hasFocus);
     if (hasFocus && keyboardActive && keyboardEditText != null)
       keyboardEditText.post(new Runnable() {
         @Override public void run() {

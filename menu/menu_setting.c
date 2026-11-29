@@ -39,10 +39,15 @@
 #include "../config.h"
 #endif
 
+#include "../record/record_native_buffer.h"
 #include "menu_setting.h"
 #include "menu_displaylist.h"
 #include "menu_cbs.h"
 #include "menu_driver.h"
+#include "menu_timedate.h"
+#ifdef HAVE_IOS_MENU
+#include "../ui/ios/RetroArchMenuBridge.h"
+#endif
 #include "menu_input.h"
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
 #include "menu_shader.h"
@@ -82,6 +87,7 @@
 
 #include "../camera/camera_driver.h"
 #include "../gfx/gfx_animation.h"
+#include "../gfx/gfx_thumbnail_results.h"
 #ifdef HAVE_GFX_WIDGETS
 #include "../gfx/gfx_widgets.h"
 #endif
@@ -117,6 +123,10 @@ void android_app_set_window_settings(bool notch_write_over,
 #include "../location_driver.h"
 #include "../network/cloud_sync_driver.h"
 #include "../record/record_driver.h"
+#ifdef HAVE_PYROWAVE
+#include "../record/record_pyrowave_lan.h"
+#include "../record/record_pyrowave_receiver.h"
+#endif
 #include "../tasks/tasks_internal.h"
 #if defined(HAVE_KEYCHAIN) && defined(HAVE_CRYPTO) && defined(HAVE_CONFIGFILE)
 #include <file/keychain.h>
@@ -135,8 +145,14 @@ void android_app_set_window_settings(bool notch_write_over,
 #ifdef HAVE_TEMPORAL_UPSCALER
 #include "../gfx/video_upscaler.h"
 #endif
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+#include "../gfx/common/vulkan_custom_driver.h"
+#endif
 #include "../gfx/video_views.h"
 #include "../gfx/video_windows.h"
+#ifdef HAVE_OPENXR
+#include "../input/common/input_openxr.h"
+#endif
 #ifdef HAVE_MODELINE
 #include "../gfx/video_crt_switch.h"
 #endif
@@ -217,6 +233,9 @@ void win32_menubar_rebuild(void);
 
 #define CONFIG_INT(a, b, c, d, e, f, g, h, i, j, k) \
    config_int(a, b, c, d, e, f, g, h, i, j, k)
+
+#define CONFIG_INT_ALT(a, b, c, d, e, f, g, h, i, j, k) \
+   config_int_alt(a, b, c, d, e, f, g, h, i, j, k)
 
 #define CONFIG_UINT_ALT(a, b, c, d, e, f, g, h, i, j, k) \
    config_uint_alt(a, b, c, d, e, f, g, h, i, j, k)
@@ -487,14 +506,14 @@ typedef struct rarch_setting_info
 /* SETTINGS LIST */
 
 /**
- * setting_set_with_string_representation:
+ * menu_setting_set_with_string_representation:
  * @setting            : pointer to setting
  * @value              : value for the setting (string)
  *
  * Set a settings' value with a string. It is assumed
  * that the string has been properly formatted.
  **/
-static int setting_set_with_string_representation(rarch_setting_t* setting,
+int menu_setting_set_with_string_representation(rarch_setting_t* setting,
       const char* value)
 {
    switch (setting->type)
@@ -636,7 +655,7 @@ static void menu_input_st_uint_cb(void *userdata, const char *str)
             {
                rarch_setting_t *setting = NULL;
                if ((setting = menu_setting_find(label)))
-                  setting_set_with_string_representation(setting, str);
+                  menu_setting_set_with_string_representation(setting, str);
             }
          }
       }
@@ -667,7 +686,7 @@ static void menu_input_st_int_cb(void *userdata, const char *str)
             {
                rarch_setting_t *setting = NULL;
                if ((setting = menu_setting_find(label)))
-                  setting_set_with_string_representation(setting, str);
+                  menu_setting_set_with_string_representation(setting, str);
             }
          }
       }
@@ -689,7 +708,7 @@ static void menu_input_st_float_cb(void *userdata, const char *str)
          {
             rarch_setting_t *setting = NULL;
             if ((setting = menu_setting_find(label)))
-               setting_set_with_string_representation(setting, str);
+               menu_setting_set_with_string_representation(setting, str);
          }
       }
    }
@@ -1208,6 +1227,13 @@ static int setting_bind_action_start(rarch_setting_t *setting)
 
    keybind->joykey  = NO_BTN;
    keybind->joyaxis = AXIS_NONE;
+   /* a hotkey's: the controllers' own go with it */
+   if (bind_type - MENU_SETTINGS_BIND_BEGIN >= RARCH_FIRST_META_KEY)
+   {
+      input_config_plays_as_clear_hotkey(
+            bind_type - MENU_SETTINGS_BIND_BEGIN);
+      config_get_ptr()->flags |= SETTINGS_FLG_MODIFIED;
+   }
 
    /* Clear old mapping bit */
    input_keyboard_mapping_bits(0, RETRO_KEYBIND_KEY(keybind));
@@ -1221,6 +1247,29 @@ static int setting_bind_action_start(rarch_setting_t *setting)
    /* Store new mapping bit */
    input_keyboard_mapping_bits(1, RETRO_KEYBIND_KEY(keybind));
 
+   return 0;
+}
+
+/* No key, mouse button or controller input bound, a hotkey's
+ * controllers' own included. */
+int menu_setting_bind_clear(rarch_setting_t *setting)
+{
+   unsigned id;
+   struct retro_keybind *keybind;
+
+   if (!setting || setting->type != ST_BIND)
+      return -1;
+   id = setting->bind_type - MENU_SETTINGS_BIND_BEGIN;
+   if (!(keybind = input_config_bind_edit(setting->index_offset, id)))
+      return -1;
+   input_keyboard_mapping_bits(0, RETRO_KEYBIND_KEY(keybind));
+   RETRO_KEYBIND_SET_KEY(keybind, RETROK_UNKNOWN);
+   RETRO_KEYBIND_SET_MBUTTON(keybind, NO_BTN);
+   keybind->joykey  = NO_BTN;
+   keybind->joyaxis = AXIS_NONE;
+   if (id >= RARCH_FIRST_META_KEY)
+      input_config_plays_as_clear_hotkey(id);
+   config_get_ptr()->flags |= SETTINGS_FLG_MODIFIED;
    return 0;
 }
 
@@ -1371,6 +1420,47 @@ static int setting_uint_action_right_default(
    }
 
    return 0;
+}
+
+static void setting_streaming_mode_adjust(rarch_setting_t *setting, bool forward)
+{
+   settings_t *settings = config_get_ptr();
+   unsigned value, i;
+   if (!setting || !settings || !recording_driver_can_stream(settings->arrays.record_driver))
+      return;
+   value = setting_uint_get(setting);
+   if (value > STREAMING_MODE_CUSTOM)
+      value = forward ? STREAMING_MODE_TWITCH : STREAMING_MODE_CUSTOM;
+   /* A bounded walk of enum choices, never a wait for a backend. */
+   for (i = 0; i <= STREAMING_MODE_CUSTOM; i++)
+   {
+      if (recording_driver_streaming_mode_supported(settings->arrays.record_driver, value))
+      {
+         if (value != setting_uint_get(setting))
+            setting_uint_set(setting, value);
+         return;
+      }
+      if (forward)
+         value = value == STREAMING_MODE_CUSTOM ? STREAMING_MODE_TWITCH : value + 1;
+      else
+         value = value ? value - 1 : STREAMING_MODE_CUSTOM;
+   }
+}
+
+static int setting_uint_action_left_streaming_mode(
+      rarch_setting_t *setting, size_t idx, bool wraparound)
+{
+   int result = setting_uint_action_left_default(setting, idx, wraparound);
+   setting_streaming_mode_adjust(setting, false);
+   return result;
+}
+
+static int setting_uint_action_right_streaming_mode(
+      rarch_setting_t *setting, size_t idx, bool wraparound)
+{
+   int result = setting_uint_action_right_default(setting, idx, wraparound);
+   setting_streaming_mode_adjust(setting, true);
+   return result;
 }
 
 static int setting_bool_action_right_with_refresh(
@@ -1772,6 +1862,7 @@ static size_t setting_get_string_representation_st_string(rarch_setting_t *setti
 static size_t setting_get_string_representation_st_bind(rarch_setting_t *setting,
       char *s, size_t len)
 {
+   size_t _len;
    unsigned index_offset                 = 0;
    unsigned id                           = 0;
    const struct retro_keybind* keybind   = NULL;
@@ -1785,9 +1876,14 @@ static size_t setting_get_string_representation_st_bind(rarch_setting_t *setting
    keybind      = input_config_bind(index_offset, id);
    auto_bind    = (const struct retro_keybind*)
       input_config_get_bind_auto(index_offset, id);
-   return input_config_get_bind_string(settings, s, keybind, auto_bind,
-         input_config_bind_names(index_offset, id),
-         input_autoconf_bind_names(index_offset, id), len);
+   _len         = input_config_get_bind_string(settings, s, keybind,
+         auto_bind, input_config_bind_names(index_offset, id),
+         input_autoconf_bind_names(index_offset, id), true, len);
+   /* a hotkey's, then the controllers' own */
+   if (id >= RARCH_FIRST_META_KEY && _len < len)
+      _len     += input_config_plays_as_hotkey_string(id, s + _len,
+            len - _len);
+   return _len;
 }
 
 static int setting_action_action_ok(
@@ -2596,7 +2692,7 @@ static rarch_setting_t setting_int_setting(const char* name,
    return result;
 }
 
-#ifdef HAVE_NETWORKING
+#if defined(HAVE_NETWORKING) || (defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID))
 static void config_bool_alt(
       rarch_setting_t **list,
       rarch_setting_info_t *list_info,
@@ -2696,6 +2792,32 @@ static void config_int(
    MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_IDX_PTR(list, list_info, name_enum_idx);
    MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_VALUE_IDX(list, list_info, SHORT_enum_idx);
 }
+
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+static void config_int_alt(
+      rarch_setting_t **list,
+      rarch_setting_info_t *list_info,
+      int *target,
+      const char *name, const char *SHORT,
+      int default_value,
+      rarch_setting_group_info_t *group_info,
+      rarch_setting_group_info_t *subgroup_info,
+      const char *parent_group,
+      change_handler_t change_handler, change_handler_t read_handler)
+{
+   if (!SETTINGS_LIST_APPEND(list, list_info))
+      return;
+
+   (*list)[list_info->index++] = setting_int_setting(
+         strdup(name), strdup(SHORT),
+         target, default_value,
+         group_info->name, subgroup_info->name, parent_group,
+         change_handler, read_handler,
+         true);
+   /* Request name and short description to be freed later */
+   SETTINGS_DATA_LIST_CURRENT_ADD_FREE_FLAGS(list, list_info, SD_FREE_FLAG_NAME | SD_FREE_FLAG_SHORT);
+}
+#endif
 
 static void config_uint_alt(
       rarch_setting_t **list,
@@ -3671,6 +3793,23 @@ static size_t setting_get_string_representation_video_font_path(
          "", len);
 }
 
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+static size_t setting_get_string_representation_vulkan_driver(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   if (!setting)
+      return 0;
+   if (vulkan_custom_driver_safe_mode())
+      return strlcpy(s, msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_VIDEO_VULKAN_DRIVER_PATH_SAFE_MODE), len);
+   if (!setting->value.target.string || !*setting->value.target.string)
+      return strlcpy(s, msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_VIDEO_VULKAN_DRIVER_PATH_SYSTEM), len);
+   return fill_pathname(s, path_basename(setting->value.target.string),
+         "", len);
+}
+#endif
+
 static size_t setting_get_string_representation_video_hdr_expand_gamut(
       rarch_setting_t *setting, char *s, size_t len)
 {
@@ -3807,107 +3946,491 @@ static size_t setting_get_string_representation_video_screen_layout(
 }
 
 #ifdef HAVE_VIDEO_WINDOWS
-static size_t setting_get_string_representation_video_screen_window_mode(
+unsigned menu_setting_video_screens(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   unsigned screens               = 2;
+   if (     video_st->views_presented
+         && video_st->views_core.num_screens > screens)
+      screens = video_st->views_core.num_screens;
+   if (screens > RETRO_VIDEO_VIEWS_MAX)
+      screens = RETRO_VIDEO_VIEWS_MAX;
+   return screens;
+}
+
+bool menu_setting_video_menu_follows_offered(unsigned follows)
+{
+   return follows < menu_setting_video_screens()
+       || follows >= VIDEO_MENU_FOLLOWS_SEPARATE;
+}
+
+/* Left and right pass over the screens Menu Follows does not offer */
+static int setting_video_menu_follows_step(rarch_setting_t *setting,
+      size_t idx, bool wraparound, bool right)
+{
+   unsigned tries;
+   if (!setting)
+      return -1;
+   for (tries = 0; tries < VIDEO_MENU_FOLLOWS_SEPARATE; tries++)
+   {
+      if (right)
+         setting_uint_action_right_with_refresh(setting, idx, wraparound);
+      else
+         setting_uint_action_left_with_refresh(setting, idx, wraparound);
+      if (menu_setting_video_menu_follows_offered(
+               *setting->value.target.unsigned_integer))
+         break;
+   }
+   return 0;
+}
+
+static int setting_uint_action_left_video_menu_follows(
+      rarch_setting_t *setting, size_t idx, bool wraparound)
+{
+   return setting_video_menu_follows_step(setting, idx, wraparound, false);
+}
+
+static int setting_uint_action_right_video_menu_follows(
+      rarch_setting_t *setting, size_t idx, bool wraparound)
+{
+   return setting_video_menu_follows_step(setting, idx, wraparound, true);
+}
+
+static size_t setting_get_string_representation_video_menu_follows(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   unsigned follows;
+   if (!setting)
+      return 0;
+   follows = *setting->value.target.unsigned_integer;
+   if (follows >= VIDEO_MENU_FOLLOWS_SEPARATE)
+      return strlcpy(s, msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_SEPARATE), len);
+   return snprintf(s, len, msg_hash_to_str(
+            MENU_ENUM_LABEL_VALUE_VIDEO_MENU_FOLLOWS_SCREEN), follows + 1);
+}
+
+static size_t setting_get_string_representation_video_notifications_window(
       rarch_setting_t *setting, char *s, size_t len)
 {
    if (setting)
    {
       switch (*setting->value.target.unsigned_integer)
       {
-         case VIDEO_WINDOW_ATTACHED:
+         case VIDEO_NOTIFICATIONS_WITH_GAME:
             return strlcpy(s, msg_hash_to_str(
-                     MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_ATTACHED), len);
-         case VIDEO_WINDOW_SEPARATE:
+                     MENU_ENUM_LABEL_VALUE_VIDEO_NOTIFICATIONS_WITH_GAME), len);
+         case VIDEO_NOTIFICATIONS_WITH_MENU:
             return strlcpy(s, msg_hash_to_str(
-                     MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_SEPARATE), len);
-         case VIDEO_WINDOW_HIDDEN:
-            return strlcpy(s, msg_hash_to_str(
-                     MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_HIDDEN), len);
+                     MENU_ENUM_LABEL_VALUE_VIDEO_NOTIFICATIONS_WITH_MENU), len);
       }
    }
    return 0;
 }
 
-/* Display N is the Nth the platform lists, 0 is Auto */
-static unsigned setting_video_screen_window_displays(void)
-{
-   video_window_display_t displays[VIDEO_WINDOW_DISPLAYS_MAX];
-   return video_driver_get_window_displays(displays,
-         VIDEO_WINDOW_DISPLAYS_MAX);
-}
-
-static size_t setting_get_string_representation_video_screen_window_monitor(
+#ifdef ANDROID
+static size_t setting_get_string_representation_video_blank_unused_screens(
       rarch_setting_t *setting, char *s, size_t len)
 {
-   video_window_display_t displays[VIDEO_WINDOW_DISPLAYS_MAX];
-   unsigned i, count, ordinal;
-   if (!setting)
-      return 0;
-   ordinal = *setting->value.target.unsigned_integer;
-   if (!ordinal)
-      return strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_AUTO), len);
-   count = video_driver_get_window_displays(displays,
-         VIDEO_WINDOW_DISPLAYS_MAX);
+   if (setting)
+   {
+      switch (*setting->value.target.unsigned_integer)
+      {
+         case VIDEO_BLANK_UNUSED_OFF:
+            return strlcpy(s, msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_OFF), len);
+         case VIDEO_BLANK_UNUSED_GAMES:
+            return strlcpy(s, msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_VIDEO_BLANK_UNUSED_GAMES), len);
+         case VIDEO_BLANK_UNUSED_ALWAYS:
+            return strlcpy(s, msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_ALWAYS), len);
+      }
+   }
+   return 0;
+}
+#endif
+
+/* The display rows' values: "" for Auto, "|main" on the desktop,
+ * "|key" a display, then "|off"; the menu's row has no Main Window
+ * or Off */
+static char setting_video_screen_display_list[
+      VIDEO_WINDOW_DISPLAYS_MAX * VIDEO_WINDOW_DISPLAY_NAME_SIZE
+      + sizeof("|" VIDEO_WINDOW_DISPLAY_MAIN)
+      + sizeof("|" VIDEO_WINDOW_DISPLAY_OFF)];
+static char setting_video_menu_display_list[
+      VIDEO_WINDOW_DISPLAYS_MAX * VIDEO_WINDOW_DISPLAY_NAME_SIZE + 1];
+/* The rows' copy of the published list, about 1 KiB, kept off the
+ * stack; app thread */
+/* A key the values can hold: named, no '|' in it, and not Off's or
+ * Main Window's */
+static bool setting_video_screen_display_offered(const char *key)
+{
+   return key[0] && !strchr(key, '|')
+      && !string_is_equal(key, VIDEO_WINDOW_DISPLAY_OFF)
+      && !string_is_equal(key, VIDEO_WINDOW_DISPLAY_MAIN);
+}
+
+#ifndef ANDROID
+bool menu_setting_video_screen_window_own(unsigned screen)
+{
+   unsigned count;
+   const video_window_display_t *displays =
+      video_driver_borrow_window_displays(&count);
+   return video_windows_display_own(displays, count,
+         config_get_ptr()->arrays.video_screen_display[screen], screen);
+}
+
+unsigned menu_setting_video_screen_page(const char *label)
+{
+   char name[64];
+   unsigned s;
+   for (s = 0; s < RETRO_VIDEO_VIEWS_MAX; s++)
+   {
+      snprintf(name, sizeof(name),
+            MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS_STR, s + 1);
+      if (string_is_equal(label, name))
+         break;
+   }
+   return s;
+}
+
+/* In @rows how many window rows follow each screen's Display row in
+ * @list; returns the screens listed, a bit each */
+static unsigned setting_video_screen_rows_find(const file_list_t *list,
+      unsigned char *rows)
+{
+   static const char *const names[] = {
+      MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_FULLSCREEN_STR,
+      MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_WIDTH_STR,
+      MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_HEIGHT_STR,
+      MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_X_STR,
+      MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_Y_STR
+   };
+   char name[64];
+   unsigned s;
+   size_t i;
+   unsigned listed = 0;
+   for (s = 0; s < RETRO_VIDEO_VIEWS_MAX; s++)
+   {
+      snprintf(name, sizeof(name),
+            MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY_STR, s + 1);
+      for (i = 0; i < list->size; i++)
+         if (string_is_equal(list->list[i].label, name))
+            break;
+      if (i == list->size)
+         continue;
+      listed |= 1u << s;
+      rows[s] = 0;
+      while (rows[s] < ARRAY_SIZE(names) && i + 1 < list->size)
+      {
+         snprintf(name, sizeof(name), names[rows[s]], s + 1);
+         if (!string_is_equal(list->list[i + 1].label, name))
+            break;
+         rows[s]++;
+         i++;
+      }
+   }
+   return listed;
+}
+
+void menu_setting_video_screen_windows_moved(void)
+{
+   unsigned char rows[RETRO_VIDEO_VIEWS_MAX];
+   unsigned sized, listed, s;
+   struct menu_state *menu_st     = menu_state_get_ptr();
+   file_list_t *list              = NULL;
+   if (!video_driver_window_rows_changed(&sized))
+      return;
+   disp_get_ptr()->flags         |= GFX_DISP_FLAG_FB_DIRTY;
+   if (sized && menu_st->entries.list)
+      list = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+   if (!list)
+      return;
+   listed = setting_video_screen_rows_find(list, rows) & sized;
+   /* Fullscreen, Width and Height without X and Y */
+   for (s = 0; s < RETRO_VIDEO_VIEWS_MAX; s++)
+      if ((listed & (1u << s)) && rows[s] == 3)
+         menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH
+                         | MENU_ST_FLAG_PREVENT_POPULATE;
+}
+#endif
+
+void menu_setting_video_screen_display_values(void)
+{
+   char key[VIDEO_WINDOW_DISPLAY_NAME_SIZE];
+   unsigned i, count;
+   size_t keys;
+   size_t len                             = 0;
+   const video_window_display_t *displays =
+      video_driver_borrow_window_displays(&count);
+   setting_video_screen_display_list[0] = '\0';
+   if (video_windows_offer_main(displays, count))
+      len = strlcpy(setting_video_screen_display_list,
+            "|" VIDEO_WINDOW_DISPLAY_MAIN,
+            sizeof(setting_video_screen_display_list));
+   keys = len;
    for (i = 0; i < count; i++)
    {
-      if (displays[i].ordinal != ordinal || !displays[i].name[0])
+      video_windows_display_key(displays, i, key, sizeof(key));
+      if (!setting_video_screen_display_offered(key))
          continue;
-      if (displays[i].dims)
-         return snprintf(s, len, "%u (%s %ux%u)", ordinal, displays[i].name,
-               VIDEO_SCALE_W(displays[i].dims), VIDEO_SCALE_H(displays[i].dims));
-      return snprintf(s, len, "%u (%s)", ordinal, displays[i].name);
+      len += strlcpy(setting_video_screen_display_list + len, "|",
+            sizeof(setting_video_screen_display_list) - len);
+      len += strlcpy(setting_video_screen_display_list + len, key,
+            sizeof(setting_video_screen_display_list) - len);
    }
-   return snprintf(s, len, "%u", ordinal);
+   /* "" alone lists nothing in the dropdown, not even Auto */
+   strlcpy(setting_video_menu_display_list,
+         len > keys ? setting_video_screen_display_list + keys : "|",
+         sizeof(setting_video_menu_display_list));
+   strlcpy(setting_video_screen_display_list + len,
+         "|" VIDEO_WINDOW_DISPLAY_OFF,
+         sizeof(setting_video_screen_display_list) - len);
 }
 
-/* Left and right go through Auto and the displays there are; one no
- * longer listed is left on the next press */
-static int setting_action_left_video_screen_window_monitor(
-      rarch_setting_t *setting, size_t idx, bool wraparound)
+static size_t setting_get_string_representation_video_screen_display(
+      rarch_setting_t *setting, char *s, size_t len)
 {
-   unsigned *p;
-   unsigned last;
+   const video_window_display_t *displays;
+   char key[VIDEO_WINDOW_DISPLAY_NAME_SIZE];
+   unsigned i, count;
+   size_t _len;
+   const char *value;
+   if (!setting)
+      return 0;
+   value = setting->value.target.string;
+   if (string_is_equal(value, VIDEO_WINDOW_DISPLAY_OFF))
+      return strlcpy(s, msg_hash_to_str(
+               setting->enum_idx == MENU_ENUM_LABEL_VIDEO_MENU_DISPLAY
+               ? MENU_ENUM_LABEL_VALUE_AUTO : MENU_ENUM_LABEL_VALUE_OFF),
+            len);
+   if (string_is_equal(value, VIDEO_WINDOW_DISPLAY_MAIN))
+      return strlcpy(s, msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_MAIN), len);
+   if (!value[0])
+      return strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_AUTO), len);
+   _len = snprintf(s, len, msg_hash_to_str(
+            MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_DISPLAY), value);
+   if (_len >= len)
+      return _len;
+   displays = video_driver_borrow_window_displays(&count);
+   for (i = 0; i < count; i++)
+   {
+      unsigned w = VIDEO_SCALE_W(displays[i].dims);
+      unsigned h = VIDEO_SCALE_H(displays[i].dims);
+      video_windows_display_key(displays, i, key, sizeof(key));
+      if (!string_is_equal(key, value))
+         continue;
+      if (displays[i].model[0] && displays[i].dims)
+         return _len + snprintf(s + _len, len - _len, " (%s %ux%u)",
+               displays[i].model, w, h);
+      if (displays[i].model[0])
+         return _len + snprintf(s + _len, len - _len, " (%s)",
+               displays[i].model);
+      if (displays[i].dims)
+         return _len + snprintf(s + _len, len - _len, " (%ux%u)", w, h);
+      break;
+   }
+   return _len;
+}
+
+/* Left and right go through Auto, Main Window on a screen's row on the
+ * desktop, the displays listed and, on a screen's row, Off; one no
+ * longer listed goes to Auto on the right and the last on the left */
+static int setting_video_screen_display_step(rarch_setting_t *setting,
+      bool right)
+{
+   const video_window_display_t *displays;
+   char key[VIDEO_WINDOW_DISPLAY_NAME_SIZE];
+   unsigned listed[VIDEO_WINDOW_DISPLAYS_MAX];
+   unsigned i, count, pos, last, m;
+   unsigned n = 0;
+   bool off;
+   char *value;
    if (!setting)
       return -1;
-   p    = setting->value.target.unsigned_integer;
-   last = setting_video_screen_window_displays();
-   if (*p > last)
-      *p = last;
-   else if (*p)
-      (*p)--;
+   value = setting->value.target.string;
+   off   = setting->enum_idx != MENU_ENUM_LABEL_VIDEO_MENU_DISPLAY;
+   displays = video_driver_borrow_window_displays(&count);
+   m        = (off && video_windows_offer_main(displays, count)) ? 1 : 0;
+   pos   = value[0] ? VIDEO_WINDOW_DISPLAYS_MAX + 3 : 0;
+   for (i = 0; i < count; i++)
+   {
+      video_windows_display_key(displays, i, key, sizeof(key));
+      if (!setting_video_screen_display_offered(key))
+         continue;
+      if (value[0] && string_is_equal(key, value))
+         pos = n + 1 + m;
+      listed[n++] = i;
+   }
+   last = off ? n + m + 1 : n;
+   if (m && string_is_equal(value, VIDEO_WINDOW_DISPLAY_MAIN))
+      pos = 1;
+   if (off && string_is_equal(value, VIDEO_WINDOW_DISPLAY_OFF))
+      pos = last;
+   if (pos > last)
+      pos = right ? 0 : last;
    else
-      *p = last;
+      pos = right ? (pos + 1) % (last + 1) : (pos + last) % (last + 1);
+   if (!pos)
+      value[0] = '\0';
+   else if (pos <= m)
+      strlcpy(value, VIDEO_WINDOW_DISPLAY_MAIN, setting->size);
+   else if (pos > n + m)
+      strlcpy(value, VIDEO_WINDOW_DISPLAY_OFF, setting->size);
+   else
+      video_windows_display_key(displays, listed[pos - 1 - m], value,
+            setting->size);
    config_get_ptr()->flags |= SETTINGS_FLG_MODIFIED;
+#ifndef ANDROID
+   /* A screen's window rows follow its choice */
+   menu_state_get_ptr()->flags |= MENU_ST_FLAG_PREVENT_POPULATE
+                               |  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+#endif
    return 0;
 }
 
-static int setting_action_right_video_screen_window_monitor(
+static int setting_string_action_left_video_screen_display(
       rarch_setting_t *setting, size_t idx, bool wraparound)
 {
-   unsigned *p;
-   if (!setting)
-      return -1;
-   p  = setting->value.target.unsigned_integer;
-   *p = (*p < setting_video_screen_window_displays()) ? *p + 1 : 0;
-   config_get_ptr()->flags |= SETTINGS_FLG_MODIFIED;
-   return 0;
+   return setting_video_screen_display_step(setting, false);
 }
 
-/* The list offers Auto, each display, and the one chosen now if a
- * display could have it */
-static int setting_action_ok_video_screen_window_monitor(
+static int setting_string_action_right_video_screen_display(
       rarch_setting_t *setting, size_t idx, bool wraparound)
 {
-   unsigned cur;
-   unsigned last;
-   if (!setting)
-      return -1;
-   cur  = *setting->value.target.unsigned_integer;
-   last = setting_video_screen_window_displays();
-   if (cur > last && cur <= VIDEO_WINDOW_DISPLAYS_MAX)
-      last = cur;
-   setting->max = (float)last;
+   return setting_video_screen_display_step(setting, true);
+}
+
+/* The values again: the list may have changed since the screens' list
+ * was built */
+static int setting_string_action_ok_video_screen_display(
+      rarch_setting_t *setting, size_t idx, bool wraparound)
+{
+   menu_setting_video_screen_display_values();
    return setting_action_ok_uint(setting, idx, wraparound);
+}
+
+static int setting_string_action_start_video_screen_display(
+      rarch_setting_t *setting)
+{
+   if (!setting)
+      return -1;
+   setting->value.target.string[0] = '\0';
+#ifndef ANDROID
+   /* A screen's window rows follow its choice */
+   menu_state_get_ptr()->flags |= MENU_ST_FLAG_PREVENT_POPULATE
+                               |  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+#endif
+   return 0;
+}
+
+#ifndef ANDROID
+/* The window rows step these; the settings keep both axes in a word.
+ * Read again on each use: a moved window changes only the settings. */
+static int setting_video_screen_window_xy[RETRO_VIDEO_VIEWS_MAX][2];
+static unsigned setting_video_screen_window_wh[RETRO_VIDEO_VIEWS_MAX][2];
+
+static void setting_video_screen_window_read(rarch_setting_t *setting)
+{
+   settings_t *settings = config_get_ptr();
+   unsigned s           = setting->index_offset;
+   unsigned pos         = settings->uints.video_screen_window_pos[s];
+   unsigned dims        = settings->uints.video_screen_window_dims[s];
+   setting_video_screen_window_xy[s][0] = VIDEO_POS_X(pos);
+   setting_video_screen_window_xy[s][1] = VIDEO_POS_Y(pos);
+   setting_video_screen_window_wh[s][0] = VIDEO_SCALE_W(dims);
+   setting_video_screen_window_wh[s][1] = VIDEO_SCALE_H(dims);
+}
+
+static void setting_video_screen_window_xy_change(rarch_setting_t *setting)
+{
+   settings_t *settings = config_get_ptr();
+   unsigned s           = setting->index_offset;
+   unsigned pos         = VIDEO_POS_PACK(
+         setting_video_screen_window_xy[s][0],
+         setting_video_screen_window_xy[s][1]);
+   /* Only a new position places the window: the menu calls this again
+    * after a Start */
+   if (pos != settings->uints.video_screen_window_pos[s])
+      settings->bools.video_screen_window_pos_set[s] = true;
+   settings->uints.video_screen_window_pos[s] = pos;
+   settings->flags |= SETTINGS_FLG_MODIFIED;
+   setting_video_screen_window_read(setting);
+   video_driver_edit_window(s);
+}
+
+static void setting_video_screen_window_wh_change(rarch_setting_t *setting)
+{
+   settings_t *settings = config_get_ptr();
+   unsigned s           = setting->index_offset;
+   unsigned was         = settings->uints.video_screen_window_dims[s];
+   unsigned w           = setting_video_screen_window_wh[s][0];
+   unsigned h           = setting_video_screen_window_wh[s][1];
+   if (!was && (w || h))
+   {
+      /* From Auto: a size to start from */
+      w = 640;
+      h = 480;
+   }
+   else if (!w || !h)
+      w = h = 0;
+   settings->uints.video_screen_window_dims[s] =
+      (w && h && VIDEO_SCALE_FITS(w, h)) ? VIDEO_SCALE_PACK(w, h)
+      : (w || h) ? was : 0;
+   /* A position means nothing with an automatic size */
+   if (!settings->uints.video_screen_window_dims[s])
+      settings->bools.video_screen_window_pos_set[s] = false;
+   settings->flags |= SETTINGS_FLG_MODIFIED;
+   /* Both rows step from what is stored, 640x480 after a jump */
+   setting_video_screen_window_read(setting);
+   video_driver_edit_window(s);
+   /* X and Y are listed only with a size */
+   if (!was != !settings->uints.video_screen_window_dims[s])
+      menu_state_get_ptr()->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH
+                                  |  MENU_ST_FLAG_PREVENT_POPULATE;
+}
+
+static size_t setting_get_string_representation_video_screen_window_size(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   if (!setting)
+      return 0;
+   setting_video_screen_window_read(setting);
+   if (*setting->value.target.unsigned_integer == 0)
+      return strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_AUTO), len);
+   return snprintf(s, len, "%u", *setting->value.target.unsigned_integer);
+}
+
+/* Start: placed automatically again */
+static int setting_video_screen_window_xy_start(rarch_setting_t *setting)
+{
+   settings_t *settings = config_get_ptr();
+   if (setting_generic_action_start_default(setting) != 0)
+      return -1;
+   settings->bools.video_screen_window_pos_set[setting->index_offset] = false;
+   return 0;
+}
+
+static size_t setting_get_string_representation_video_screen_window_pos(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   settings_t *settings = config_get_ptr();
+   if (!setting)
+      return 0;
+   setting_video_screen_window_read(setting);
+   if (!settings->bools.video_screen_window_pos_set[setting->index_offset])
+      return strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_AUTO), len);
+   return snprintf(s, len, "%d", setting_int_get(setting));
+}
+#endif
+
+static int setting_action_video_screen_windows_restore(
+      rarch_setting_t *setting, size_t idx, bool wraparound)
+{
+   video_driver_restore_windows();
+   return 0;
 }
 #endif
 
@@ -4078,6 +4601,100 @@ static size_t setting_get_string_representation_video_openxr_edit_pause(
             : MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_EDIT_PAUSE_OFF), len);
 }
 
+static size_t setting_get_string_representation_video_openxr_touch_hands(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   if (setting)
+   {
+      switch (*setting->value.target.unsigned_integer)
+      {
+         case VIDEO_OPENXR_TOUCH_HANDS_BOTH:
+            return strlcpy(s, msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_TOUCH_HANDS_BOTH), len);
+         case VIDEO_OPENXR_TOUCH_HANDS_LEFT:
+            return strlcpy(s, msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_TOUCH_HANDS_LEFT), len);
+         case VIDEO_OPENXR_TOUCH_HANDS_RIGHT:
+            return strlcpy(s, msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_TOUCH_HANDS_RIGHT), len);
+         case VIDEO_OPENXR_TOUCH_HANDS_NONE:
+            return strlcpy(s, msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_TOUCH_HANDS_NONE), len);
+      }
+   }
+   return 0;
+}
+
+static size_t setting_get_string_representation_video_openxr_touch_button(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   enum msg_hash_enums name;
+   if (!setting)
+      return 0;
+   switch (*setting->value.target.unsigned_integer)
+   {
+      case VIDEO_OPENXR_TOUCH_BUTTON_TRIGGER:
+         name = MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_TOUCH_BUTTON_TRIGGER;
+         break;
+      case VIDEO_OPENXR_TOUCH_BUTTON_GRIP:
+         name = MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_TOUCH_BUTTON_GRIP;
+         break;
+      case VIDEO_OPENXR_TOUCH_BUTTON_STICK:
+         name = MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_TOUCH_BUTTON_STICK;
+         break;
+      case VIDEO_OPENXR_TOUCH_BUTTON_BUMPER:
+         name = MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_TOUCH_BUTTON_BUMPER;
+         break;
+      case VIDEO_OPENXR_TOUCH_BUTTON_A:
+         name = MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_TOUCH_BUTTON_A;
+         break;
+      case VIDEO_OPENXR_TOUCH_BUTTON_B:
+         name = MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_TOUCH_BUTTON_B;
+         break;
+      case VIDEO_OPENXR_TOUCH_BUTTON_X:
+         name = MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_TOUCH_BUTTON_X;
+         break;
+      case VIDEO_OPENXR_TOUCH_BUTTON_Y:
+         name = MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_TOUCH_BUTTON_Y;
+         break;
+      default:
+         return 0;
+   }
+#ifdef HAVE_OPENXR
+   if (!input_openxr_touch_offered(*setting->value.target.unsigned_integer))
+      return snprintf(s, len, msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_TOUCH_BUTTON_MISSING),
+            msg_hash_to_str(name));
+#endif
+   return strlcpy(s, msg_hash_to_str(name), len);
+}
+
+/* The next or previous Touch Button the controllers have, round. The
+ * row is listed only with HAVE_OPENXR. */
+static int setting_uint_step_video_openxr_touch_button(
+      rarch_setting_t *setting, bool forward)
+{
+   if (!setting)
+      return -1;
+#ifdef HAVE_OPENXR
+   *setting->value.target.unsigned_integer = input_openxr_touch_step(
+         *setting->value.target.unsigned_integer, forward);
+#endif
+   return 0;
+}
+
+static int setting_uint_action_left_video_openxr_touch_button(
+      rarch_setting_t *setting, size_t idx, bool wraparound)
+{
+   return setting_uint_step_video_openxr_touch_button(setting, false);
+}
+
+static int setting_uint_action_right_video_openxr_touch_button(
+      rarch_setting_t *setting, size_t idx, bool wraparound)
+{
+   return setting_uint_step_video_openxr_touch_button(setting, true);
+}
+
 static size_t setting_get_string_representation_video_openxr_placement(
       rarch_setting_t *setting, char *s, size_t len)
 {
@@ -4096,43 +4713,6 @@ static size_t setting_get_string_representation_video_openxr_placement(
                      MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_PLACEMENT_LAZY), len);
       }
    }
-   return 0;
-}
-
-/* Stereo 3D & Screens has no Stereo Mode entry while the headset is
- * on, so Headset Output is one entry higher: the cursor follows it. */
-static void setting_video_openxr_enable_follow(bool was, bool now)
-{
-   struct menu_state *menu_st = menu_state_get_ptr();
-   if (now && !was)
-   {
-      if (menu_st->selection_ptr)
-         menu_st->selection_ptr--;
-   }
-   else if (was && !now)
-      menu_st->selection_ptr++;
-}
-
-static int setting_bool_action_ok_video_openxr_enable(
-      rarch_setting_t *setting, size_t idx, bool wraparound)
-{
-   bool was;
-   if (!setting)
-      return -1;
-   was = *setting->value.target.boolean;
-   setting_bool_action_left_with_refresh(setting, idx, wraparound);
-   setting_video_openxr_enable_follow(was, *setting->value.target.boolean);
-   return 0;
-}
-
-static int setting_action_start_video_openxr_enable(rarch_setting_t *setting)
-{
-   bool was;
-   if (!setting)
-      return -1;
-   was = *setting->value.target.boolean;
-   setting_generic_action_start_default(setting);
-   setting_video_openxr_enable_follow(was, *setting->value.target.boolean);
    return 0;
 }
 
@@ -4578,6 +5158,17 @@ static void setting_set_string_representation_timedate_date_separator(char *s)
       default:
          break;
    }
+}
+
+static size_t setting_get_string_representation_uint_menu_timedate_mode(
+   rarch_setting_t *setting, char *s, size_t len)
+{
+   if (!setting)
+      return 0;
+   return strlcpy(s, msg_hash_to_str(
+         (*setting->value.target.unsigned_integer == MENU_TIMEDATE_MODE_MANUAL)
+         ? MENU_ENUM_LABEL_VALUE_TIMEDATE_MODE_MANUAL
+         : MENU_ENUM_LABEL_VALUE_TIMEDATE_MODE_AUTOMATIC), len);
 }
 
 static size_t setting_get_string_representation_uint_menu_timedate_style(
@@ -6819,6 +7410,19 @@ static bool setting_is_protected_driver(rarch_setting_t *setting)
    return false;
 }
 
+static bool setting_skip_driver(const rarch_setting_t *setting)
+{
+   const char *ident = setting->value.target.string;
+   if (string_is_equal(ident, "null"))
+      return true;
+#ifdef HAVE_IOS_MENU
+   if (setting->enum_idx == MENU_ENUM_LABEL_MENU_DRIVER
+         && string_is_equal(ident, "ios") && !ios_menu_bridge_available())
+      return true;
+#endif
+   return false;
+}
+
 static int setting_action_left_analog_dpad_mode(
       rarch_setting_t *setting, size_t idx, bool wraparound)
 {
@@ -6869,10 +7473,51 @@ unsigned libretro_device_get_size(unsigned *devices, size_t devices_size, unsign
    return types;
 }
 
+void menu_setting_libretro_device_set(unsigned port, unsigned device)
+{
+   retro_ctx_controller_info_t pad;
+   input_config_set_device(port, device);
+   pad.port   = port;
+   pad.device = device;
+   core_set_controller_port_device(&pad);
+}
+
+const char *menu_setting_libretro_device_name(unsigned port,
+      unsigned device)
+{
+   const struct retro_controller_description *desc = NULL;
+   const char *name              = NULL;
+   rarch_system_info_t *sys_info = &runloop_state_get_ptr()->system;
+   if (port < sys_info->ports.size)
+      desc = libretro_find_controller_description(
+            &sys_info->ports.data[port], device);
+   if (desc)
+      name = desc->desc;
+   if (!name)
+   {
+      /* Find generic name. */
+      switch (device)
+      {
+         case RETRO_DEVICE_NONE:
+            name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NONE);
+            break;
+         case RETRO_DEVICE_JOYPAD:
+            name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_RETROPAD);
+            break;
+         case RETRO_DEVICE_ANALOG:
+            name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_RETROPAD_WITH_ANALOG);
+            break;
+         default:
+            name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_UNKNOWN);
+            break;
+      }
+   }
+   return name ? name : "";
+}
+
 static int setting_action_left_libretro_device_type(
       rarch_setting_t *setting, size_t idx, bool wraparound)
 {
-   retro_ctx_controller_info_t pad;
    unsigned current_device, current_idx, i, devices[128],
             types = 0, port = 0;
    struct menu_state *menu_st     = menu_state_get_ptr();
@@ -6896,12 +7541,7 @@ static int setting_action_left_libretro_device_type(
    current_device = devices
       [(current_idx + types - 1) % types];
 
-   input_config_set_device(port, current_device);
-
-   pad.port   = port;
-   pad.device = current_device;
-
-   core_set_controller_port_device(&pad);
+   menu_setting_libretro_device_set(port, current_device);
 
    menu_st->flags            |=  MENU_ST_FLAG_PREVENT_POPULATE
                               |  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
@@ -6934,7 +7574,7 @@ static int setting_action_left_input_remap_port(
       return -1;
 
    port = setting->index_offset;
-   was  = settings->uints.input_remap_ports[port];
+   was  = input_remapping_user_port(port);
 
    /* MAX_USERS is 'None', between the last port and the first */
    if (settings->uints.input_remap_ports[port] > 0)
@@ -6942,7 +7582,7 @@ static int setting_action_left_input_remap_port(
    else
       settings->uints.input_remap_ports[port] = MAX_USERS;
    setting_input_remap_port_follow(menu_st, was,
-         settings->uints.input_remap_ports[port]);
+         input_remapping_user_port(port));
    input_first_press_set_by_hand(port);
 
    /* Must be called whenever settings->uints.input_remap_ports
@@ -7295,12 +7935,12 @@ static int setting_string_action_left_driver(
 
    /* Find the previous driver in the array of drivers.
     * If the driver is protected, keep finding more previous drivers while the
-    * driver is null or until there are no more previous drivers. */
+    * driver is unavailable or until there are no more previous drivers. */
    success = driver_ctl(RARCH_DRIVER_CTL_FIND_PREV, &drv);
    if (setting_is_protected_driver(setting))
    {
       while (    success
-             &&  memcmp(drv.s, "null", 4) == 0 && drv.s[4] == '\0'
+             &&  setting_skip_driver(setting)
              && (success = driver_ctl(RARCH_DRIVER_CTL_FIND_PREV, &drv)));
    }
 
@@ -7313,7 +7953,7 @@ static int setting_string_action_left_driver(
       {
          /* If wraparound is enabled, find the LAST driver in the array of drivers.
           * If the driver is protected, find the previous driver and keep finding more
-          * previous drivers while the driver is null or until there are no more previous drivers. */
+          * previous drivers while the driver is unavailable or until there are no more previous drivers. */
          drv.label = setting->name;
          drv.s     = setting->value.target.string;
          drv.len   = setting->size;
@@ -7321,7 +7961,7 @@ static int setting_string_action_left_driver(
          if (setting_is_protected_driver(setting))
          {
             while (    success
-                   &&  memcmp(drv.s, "null", 4) == 0 && drv.s[4] == '\0'
+                   &&  setting_skip_driver(setting)
                    && (success = driver_ctl(RARCH_DRIVER_CTL_FIND_PREV, &drv)));
          }
       }
@@ -7329,10 +7969,10 @@ static int setting_string_action_left_driver(
       {
          /* If wraparound is disabled and if the driver is protected,
           * find the next driver in the array of drivers and keep finding more
-          * next drivers while the driver is null or until there are no more next drivers. */
+          * next drivers while the driver is unavailable or until there are no more next drivers. */
          success = driver_ctl(RARCH_DRIVER_CTL_FIND_NEXT, &drv);
          while (    success
-                &&  memcmp(drv.s, "null", 4) == 0 && drv.s[4] == '\0'
+                &&  setting_skip_driver(setting)
                 && (success = driver_ctl(RARCH_DRIVER_CTL_FIND_NEXT, &drv)));
       }
    }
@@ -7618,12 +8258,12 @@ static int setting_string_action_right_driver(
 
    /* Find the next driver in the array of drivers.
     * If the driver is protected, keep finding next drivers while the
-    * driver is null or until there are no more next drivers. */
+    * driver is unavailable or until there are no more next drivers. */
    success = driver_ctl(RARCH_DRIVER_CTL_FIND_NEXT, &drv);
    if (setting_is_protected_driver(setting))
    {
       while (    success
-             &&  memcmp(drv.s, "null", 4) == 0 && drv.s[4] == '\0'
+             &&  setting_skip_driver(setting)
              && (success = driver_ctl(RARCH_DRIVER_CTL_FIND_NEXT, &drv)));
    }
 
@@ -7636,7 +8276,7 @@ static int setting_string_action_right_driver(
       {
          /* If wraparound is enabled, find the first driver in the array of drivers.
           * If the driver is protected, find the next driver and keep finding more
-          * next drivers while the driver is null or until there are no more next drivers. */
+          * next drivers while the driver is unavailable or until there are no more next drivers. */
          drv.label = setting->name;
          drv.s     = setting->value.target.string;
          drv.len   = setting->size;
@@ -7644,7 +8284,7 @@ static int setting_string_action_right_driver(
          if (setting_is_protected_driver(setting))
          {
             while (    success
-                   &&  memcmp(drv.s, "null", 4) == 0 && drv.s[4] == '\0'
+                   &&  setting_skip_driver(setting)
                    && (success = driver_ctl(RARCH_DRIVER_CTL_FIND_NEXT, &drv)));
          }
       }
@@ -7652,10 +8292,10 @@ static int setting_string_action_right_driver(
       {
          /* If wraparound is disabled and if the driver is protected,
           * find the previous driver in the array of drivers and keep finding more
-          * previous drivers while the driver is null or until there are no more previous drivers. */
+          * previous drivers while the driver is unavailable or until there are no more previous drivers. */
          success = driver_ctl(RARCH_DRIVER_CTL_FIND_PREV, &drv);
          while (    success
-                &&  memcmp(drv.s, "null", 4) == 0 && drv.s[4] == '\0'
+                &&  setting_skip_driver(setting)
                 && (success = driver_ctl(RARCH_DRIVER_CTL_FIND_PREV, &drv)));
       }
    }
@@ -8398,45 +9038,10 @@ static size_t setting_get_string_representation_uint_libretro_device(
       rarch_setting_t *setting,
       char *s, size_t len)
 {
-   unsigned index_offset, device;
-   const struct retro_controller_description *desc = NULL;
-   const char *name              = NULL;
-   rarch_system_info_t *sys_info = &runloop_state_get_ptr()->system;
    if (!setting)
       return 0;
-   index_offset                = setting->index_offset;
-   device                      = input_config_get_device(index_offset);
-   if (sys_info)
-   {
-      if (index_offset < sys_info->ports.size)
-         desc = libretro_find_controller_description(
-               &sys_info->ports.data[index_offset],
-               device);
-   }
-   if (desc)
-      name = desc->desc;
-   if (!name)
-   {
-      /* Find generic name. */
-      switch (device)
-      {
-         case RETRO_DEVICE_NONE:
-            name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NONE);
-            break;
-         case RETRO_DEVICE_JOYPAD:
-            name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_RETROPAD);
-            break;
-         case RETRO_DEVICE_ANALOG:
-            name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_RETROPAD_WITH_ANALOG);
-            break;
-         default:
-            name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_UNKNOWN);
-            break;
-      }
-   }
-   if (name && *name)
-      return strlcpy(s, name, len);
-   return 0;
+   return strlcpy(s, menu_setting_libretro_device_name(setting->index_offset,
+         input_config_get_device(setting->index_offset)), len);
 }
 
 static size_t setting_get_string_representation_uint_analog_dpad_mode(
@@ -8767,6 +9372,7 @@ static size_t setting_get_string_representation_input_rotation(
    return strlcpy(s, msg_hash_to_str(e), len);
 }
 
+#ifdef HAVE_OVERLAY
 static size_t setting_get_string_representation_overlay_contact_method(
       rarch_setting_t *setting, char *s, size_t len)
 {
@@ -8784,6 +9390,7 @@ static size_t setting_get_string_representation_overlay_contact_method(
    }
    return strlcpy(s, msg_hash_to_str(e), len);
 }
+#endif
 
 static size_t setting_get_string_representation_socd(
       rarch_setting_t *setting, char *s, size_t len)
@@ -9314,6 +9921,11 @@ int menu_action_handle_setting(rarch_setting_t *setting,
 {
    if (!setting)
       return -1;
+
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+   if (setting->actions->read == setting_video_screen_window_read)
+      setting_video_screen_window_read(setting);
+#endif
 
    switch (setting->type)
    {
@@ -9848,27 +10460,18 @@ static int setting_action_start_custom_vp_height(rarch_setting_t *setting)
 
 static int setting_action_start_libretro_device_type(rarch_setting_t *setting)
 {
-   retro_ctx_controller_info_t pad;
-   unsigned port = 0;
-
    if (!setting || setting_generic_action_start_default(setting) != 0)
       return -1;
 
-   port             = setting->index_offset;
-
-   input_config_set_device(port, RETRO_DEVICE_JOYPAD);
-
-   pad.port         = port;
-   pad.device       = RETRO_DEVICE_JOYPAD;
-
-   core_set_controller_port_device(&pad);
+   menu_setting_libretro_device_set(setting->index_offset,
+         RETRO_DEVICE_JOYPAD);
 
    return 0;
 }
 
 static int setting_action_start_input_remap_port(rarch_setting_t *setting)
 {
-   unsigned port;
+   unsigned port, was;
    settings_t *settings                    = config_get_ptr();
    struct menu_state *menu_st              = menu_state_get_ptr();
 
@@ -9876,9 +10479,10 @@ static int setting_action_start_input_remap_port(rarch_setting_t *setting)
       return -1;
 
    port                                    = setting->index_offset;
-   setting_input_remap_port_follow(menu_st,
-         settings->uints.input_remap_ports[port], port);
+   was                                     = input_remapping_user_port(port);
    settings->uints.input_remap_ports[port] = port;
+   setting_input_remap_port_follow(menu_st, was,
+         input_remapping_user_port(port));
    input_first_press_set_by_hand(port);
 
    /* Must be called whenever settings->uints.input_remap_ports
@@ -9963,7 +10567,6 @@ static int setting_action_right_analog_dpad_mode(
 static int setting_action_right_libretro_device_type(
       rarch_setting_t *setting, size_t idx, bool wraparound)
 {
-   retro_ctx_controller_info_t pad;
    unsigned current_device, current_idx, i, devices[128],
             types = 0, port = 0;
    struct menu_state *menu_st     = menu_state_get_ptr();
@@ -9987,12 +10590,7 @@ static int setting_action_right_libretro_device_type(
    current_device = devices
       [(current_idx + 1) % types];
 
-   input_config_set_device(port, current_device);
-
-   pad.port   = port;
-   pad.device = current_device;
-
-   core_set_controller_port_device(&pad);
+   menu_setting_libretro_device_set(port, current_device);
 
    menu_st->flags            |=  MENU_ST_FLAG_PREVENT_POPULATE
                               |  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
@@ -10011,14 +10609,14 @@ static int setting_action_right_input_remap_port(
       return -1;
 
    port = setting->index_offset;
-   was  = settings->uints.input_remap_ports[port];
+   was  = input_remapping_user_port(port);
 
    if (settings->uints.input_remap_ports[port] < MAX_USERS)
       settings->uints.input_remap_ports[port]++;
    else
       settings->uints.input_remap_ports[port] = 0;
    setting_input_remap_port_follow(menu_st, was,
-         settings->uints.input_remap_ports[port]);
+         input_remapping_user_port(port));
    input_first_press_set_by_hand(port);
 
    /* Must be called whenever settings->uints.input_remap_ports
@@ -10248,14 +10846,11 @@ static size_t get_string_representation_input_device_index(
                   ? device_name
                   : msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NOT_AVAILABLE));
 
-      if (device_name && *device_name)
-      {
-         unsigned idx = input_config_get_device_name_index(map);
-
-         /* If idx is non-zero, it's part of a set */
-         if (idx > 0 && _len < len)
-            _len += snprintf(s + _len, len - _len, " (%u)", idx);
-      }
+      /* with a name of its own, no call: one load and a bit */
+      if (     (input_devices_tagged & (1u << map))
+            && device_name && *device_name && _len < len)
+         _len += input_config_get_device_tag(map, true, s + _len,
+               len - _len);
 
       /* several ports on one pad is allowed; say so, in case it is
        * not what was meant */
@@ -10647,15 +11242,12 @@ static void write_handler_logging_verbosity(rarch_setting_t *setting)
 
    rarch_cmd                    = write_handler_get_cmd(setting);
 
-   /* The framework has already written the bound flag when this
+   /* The framework has already written the bound copy when this
     * runs, so the freshly written value names the transition the
-    * person asked for. Reading verbosity_is_enabled() here - the
-    * same memory, post-write - took every transition backwards: the
-    * flag snapped back on each press and the log file churned in
-    * the opposite direction of the display. verbosity_enable() and
-    * verbosity_disable() re-assert the flag idempotently and carry
-    * the console attach/detach side effect the direct write skips,
-    * which is what keeps verbosity_get_ptr()'s binding honest. */
+    * person asked for; verbosity_is_enabled() still holds the old
+    * one. verbosity_enable() and verbosity_disable() carry it to the
+    * flag the logging threads read and attach or detach the console,
+    * which the direct write skips. */
    if (*setting->value.target.boolean)
    {
       settings_t *settings = config_get_ptr();
@@ -10703,19 +11295,53 @@ static void general_write_handler(rarch_setting_t *setting)
    if (     setting->enum_idx >= MENU_ENUM_LABEL_INPUT_KEYBOARD_INDEX
          && setting->enum_idx <= MENU_ENUM_LABEL_INPUT_KEYBOARD_INDEX_LAST)
       input_keyboard_pin_from_index(setting->index_offset);
+   /* and a controller, over Plays As moves or the headset's */
+   if (     setting->enum_idx >= MENU_ENUM_LABEL_INPUT_DEVICE_INDEX
+         && setting->enum_idx <= MENU_ENUM_LABEL_INPUT_DEVICE_INDEX_LAST)
+      input_driver_ports_user_set(setting->index_offset);
 #ifdef HAVE_VIDEO_WINDOWS
+   /* a screen's window rows: its window follows them, after a close
+    * too */
+   if (     setting->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY
+         && setting->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY_LAST)
+      video_driver_edit_window(setting->enum_idx
+            - MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY);
+   else if (setting->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_FULLSCREEN
+         && setting->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_FULLSCREEN_LAST)
+      video_driver_edit_window(setting->enum_idx
+            - MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_FULLSCREEN);
+   else if (setting->enum_idx == MENU_ENUM_LABEL_VIDEO_WINDOWS_ENABLE)
+      video_driver_restore_windows();
    /* a screen sent back to the main window gets another try at the
     * window or display it is now given */
-   if (     (   setting->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MODE
-             && setting->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MODE_LAST)
-         || (   setting->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MONITOR
-             && setting->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MONITOR_LAST)
-         || setting->enum_idx == MENU_ENUM_LABEL_VIDEO_WINDOWS_ENABLE)
-      video_driver_restore_windows();
+   else if (setting->enum_idx == MENU_ENUM_LABEL_VIDEO_MENU_FOLLOWS
+         || setting->enum_idx == MENU_ENUM_LABEL_VIDEO_MENU_DISPLAY
+         || setting->enum_idx == MENU_ENUM_LABEL_VIDEO_NOTIFICATIONS_WINDOW)
+      video_driver_retry_windows();
 #endif
 
    switch (setting->enum_idx)
    {
+#ifdef HAVE_PYROWAVE
+      case MENU_ENUM_LABEL_PYROWAVE_DISCOVERY_ENABLE:
+         if (!settings->bools.pyrowave_discovery_enable)
+         {
+            if (record_pyrowave_lan_sending()) command_event(CMD_EVENT_RECORD_DEINIT, NULL);
+            record_pyrowave_lan_stop();
+            if (record_pyrowave_receiver_port()) record_pyrowave_receiver_stop();
+         }
+         break;
+      case MENU_ENUM_LABEL_PYROWAVE_DEVICE_NAME:
+      case MENU_ENUM_LABEL_PYROWAVE_SHADER_DIRECTORY:
+         if (record_pyrowave_lan_sending()) command_event(CMD_EVENT_RECORD_DEINIT, NULL);
+         record_pyrowave_lan_stop();
+         record_pyrowave_receiver_stop();
+         break;
+#endif
+      case MENU_ENUM_LABEL_VIDEO_GPU_INDEX:
+         video_driver_gpu_index_select(video_context_driver_get_api(),
+               *setting->value.target.integer);
+         break;
       case MENU_ENUM_LABEL_VIDEO_SHADERS_ENABLE:
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
          video_shader_toggle(settings, true);
@@ -10738,6 +11364,37 @@ static void general_write_handler(rarch_setting_t *setting)
          /* Push the new policy to the active SSL backend so it takes
           * effect on the next HTTPS connection without a restart. */
          ssl_socket_set_verify_mode(*setting->value.target.unsigned_integer);
+         break;
+#endif
+#ifdef HAVE_SMBCLIENT
+      case MENU_ENUM_LABEL_SMB_CLIENT_SERVER:
+      case MENU_ENUM_LABEL_SMB_CLIENT_SHARE:
+      case MENU_ENUM_LABEL_SMB_CLIENT_SUBDIR:
+      case MENU_ENUM_LABEL_SMB_CLIENT_USERNAME:
+      case MENU_ENUM_LABEL_SMB_CLIENT_PASSWORD:
+      case MENU_ENUM_LABEL_SMB_CLIENT_WORKGROUP:
+      case MENU_ENUM_LABEL_SMB_CLIENT_REALM:
+      case MENU_ENUM_LABEL_SMB_CLIENT_KDC:
+      case MENU_ENUM_LABEL_SMB_CLIENT_AUTH_MODE:
+      case MENU_ENUM_LABEL_SMB_CLIENT_NUM_CONTEXTS:
+      case MENU_ENUM_LABEL_SMB_CLIENT_TIMEOUT:
+      case MENU_ENUM_LABEL_SMB_CLIENT_READAHEAD:
+         /* the client keeps copies of the numbers */
+         retroarch_smb_init();
+         break;
+#endif
+#ifdef HAVE_NFSCLIENT
+      case MENU_ENUM_LABEL_NFS_CLIENT_SERVER:
+      case MENU_ENUM_LABEL_NFS_CLIENT_EXPORT:
+      case MENU_ENUM_LABEL_NFS_CLIENT_TIMEOUT:
+      case MENU_ENUM_LABEL_NFS_CLIENT_NUM_CONTEXTS:
+      case MENU_ENUM_LABEL_NFS_CLIENT_PORT:
+      case MENU_ENUM_LABEL_NFS_CLIENT_MOUNT_PORT:
+      case MENU_ENUM_LABEL_NFS_CLIENT_VERSION:
+      case MENU_ENUM_LABEL_NFS_CLIENT_READAHEAD:
+         /* the client keeps copies of the numbers, and connections
+          * made with the old settings */
+         retroarch_nfs_init();
          break;
 #endif
 #ifndef HAVE_LAKKA
@@ -11157,6 +11814,9 @@ static void general_write_handler(rarch_setting_t *setting)
          break;
       case MENU_ENUM_LABEL_INPUT_MAX_USERS:
          command_event(CMD_EVENT_CONTROLLER_INIT, NULL);
+         /* a player past Max Users plays Auto: placed again */
+         if (input_config_plays_as_active())
+            input_autoconfigure_reallocate_ports(MAX_USERS);
          break;
 #ifdef ANDROID
       case MENU_ENUM_LABEL_INPUT_SELECT_PHYSICAL_KEYBOARD:
@@ -11288,6 +11948,18 @@ static void general_write_handler(rarch_setting_t *setting)
             }
          }
          break;
+#ifdef HAVE_COCOATOUCH
+      case MENU_ENUM_LABEL_VIDEO_IOS_MARGIN_LEFT:
+      case MENU_ENUM_LABEL_VIDEO_IOS_MARGIN_RIGHT:
+      case MENU_ENUM_LABEL_VIDEO_IOS_MARGIN_TOP:
+      case MENU_ENUM_LABEL_VIDEO_IOS_MARGIN_BOTTOM:
+         {
+            /* ui_cocoatouch.m */
+            void cocoa_request_layout(void);
+            cocoa_request_layout();
+         }
+         break;
+#endif
       case MENU_ENUM_LABEL_SCREEN_ORIENTATION:
 #ifndef ANDROID
          /* FIXME: Changing at runtime on Android causes setting to somehow be incremented again, many times */
@@ -11405,6 +12077,7 @@ static void general_write_handler(rarch_setting_t *setting)
 #endif
          break;
       case MENU_ENUM_LABEL_VIDEO_WINDOW_OPACITY:
+      case MENU_ENUM_LABEL_VIDEO_WINDOWED_VRR_WORKAROUND:
          video_display_server_set_window_opacity(settings->uints.video_window_opacity);
          break;
       case MENU_ENUM_LABEL_VIDEO_WINDOW_SHOW_DECORATIONS:
@@ -11756,6 +12429,10 @@ static void general_write_handler(rarch_setting_t *setting)
                   settings->bools.ui_suspend_screensaver_enable);
          }
          break;
+      case MENU_ENUM_LABEL_PLAYLIST_THUMBNAIL_OTHER_REGIONS:
+         gfx_thumbnail_results_set_other_regions(
+               settings->bools.playlist_thumbnail_other_regions);
+         break;
       default:
          /* Special cases */
 
@@ -11979,11 +12656,47 @@ static void update_streaming_url_write_handler(rarch_setting_t *setting)
    recording_driver_update_streaming_url();
 }
 
+static void setting_record_buffer_range(rarch_setting_t *setting)
+{
+   settings_t *settings = config_get_ptr();
+   const record_driver_t *driver;
+   if (!setting || !settings)
+      return;
+   driver = recording_driver_find(settings->arrays.record_driver);
+   if (recording_is_native_gpu(driver))
+   {
+      setting->min = recording_native_buffer_min(driver->ident);
+      setting->max = RECORD_GPU_QUEUE_SLOTS;
+      setting->step = 1;
+      setting->offset_by = (unsigned)setting->min;
+      setting->default_value.unsigned_integer = 4;
+      setting_uint_set(setting, recording_native_buffer_count(driver->ident,
+               setting_uint_get(setting)));
+   }
+   else
+   {
+      setting->min = MIN_VIDEO_RECORD_FIFO_FRAMES;
+      setting->max = MAX_VIDEO_RECORD_FIFO_FRAMES;
+      setting->step = 4;
+      setting->offset_by = MIN_VIDEO_RECORD_FIFO_FRAMES;
+      setting->default_value.unsigned_integer = DEFAULT_VIDEO_RECORD_FIFO_FRAMES;
+      if (setting_uint_get(setting) < MIN_VIDEO_RECORD_FIFO_FRAMES)
+         setting_uint_set(setting, MIN_VIDEO_RECORD_FIFO_FRAMES);
+   }
+}
+
 static void record_driver_write_handler(rarch_setting_t *setting)
 {
    /* Force the recording settings page to rebuild so that
     * driver-specific items are shown/hidden immediately. */
    struct menu_state *menu_st = menu_state_get_ptr();
+   settings_t *settings       = config_get_ptr();
+   setting_record_buffer_range(menu_setting_find_enum(
+            MENU_ENUM_LABEL_VIDEO_RECORD_FIFO_FRAMES));
+   if (settings && recording_driver_can_stream(settings->arrays.record_driver)
+         && !recording_driver_streaming_mode_supported(
+            settings->arrays.record_driver, settings->uints.streaming_mode))
+      settings->uints.streaming_mode = STREAMING_MODE_CUSTOM;
    menu_st->flags |= MENU_ST_FLAG_PREVENT_POPULATE
                     | MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
 }
@@ -12167,6 +12880,8 @@ static void timezone_change_handler(rarch_setting_t *setting)
       return;
 
    config_set_timezone(setting->value.target.string);
+   menu_state_get_ptr()->timedate_zone_order =
+         (uint8_t)menu_timedate_host_order();
 
    if ((tzfp = filestream_open(LAKKA_TIMEZONE_PATH,
                RETRO_VFS_FILE_ACCESS_WRITE,
@@ -12762,6 +13477,8 @@ static void settings_list_add_desc(
                (enum ui_setting_type)d->ui_type;
       if (d->values)
          MENU_SETTINGS_LIST_CURRENT_ADD_VALUES(list, list_info, d->values);
+      if (d->name_enum == MENU_ENUM_LABEL_VIDEO_RECORD_FIFO_FRAMES)
+         setting_record_buffer_range(&(*list)[list_info->index - 1]);
    }
 }
 
@@ -13589,6 +14306,13 @@ static const setting_desc_t vid_desc_2[] = {
 static const setting_desc_t vid_desc_3[] = {
 /* GENERATED: rows come from settings_def_vulkan_gpu_index.h in order. */
 #include "../settings/settings_def_vulkan_gpu_index.h"
+};
+#endif
+
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+static const setting_desc_t vulkan_driver_desc[] = {
+/* GENERATED: rows come from settings_def_vulkan_driver_path.h in order. */
+#include "../settings/settings_def_vulkan_driver_path.h"
 };
 #endif
 
@@ -14964,6 +15688,29 @@ static const setting_desc_t dir_desc_2[] = {
 #include "../settings/settings_def_dir_cache_log.h"
 };
 
+static size_t setting_get_string_representation_camera_pip_corner(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   enum msg_hash_enums label = MENU_ENUM_LABEL_VALUE_CHEEVOS_APPEARANCE_ANCHOR_BOTTOMRIGHT;
+   if (!setting)
+      return 0;
+   switch (*setting->value.target.unsigned_integer)
+   {
+      case CAMERA_PIP_TOP_LEFT:
+         label = MENU_ENUM_LABEL_VALUE_CHEEVOS_APPEARANCE_ANCHOR_TOPLEFT;
+         break;
+      case CAMERA_PIP_TOP_RIGHT:
+         label = MENU_ENUM_LABEL_VALUE_CHEEVOS_APPEARANCE_ANCHOR_TOPRIGHT;
+         break;
+      case CAMERA_PIP_BOTTOM_LEFT:
+         label = MENU_ENUM_LABEL_VALUE_CHEEVOS_APPEARANCE_ANCHOR_BOTTOMLEFT;
+         break;
+      default:
+         break;
+   }
+   return strlcpy(s, msg_hash_to_str(label), len);
+}
+
 static const setting_desc_t privacy_desc_0[] = {
 /* GENERATED: rows come from settings_def_privacy_camera.h in order. */
 #include "../settings/settings_def_privacy_camera.h"
@@ -15126,10 +15873,15 @@ static void settings_build_main_menu(
 
             ADD_DESC(mm_desc_10);
 
+#ifdef HAVE_PYROWAVE
+      /* PyroWave's LAN settings live here and need no recorder */
+            ADD_DESC(mm_desc_11);
+#else
       if (string_is_not_equal(settings->arrays.record_driver, "null"))
       {
             ADD_DESC(mm_desc_11);
       }
+#endif
 
             ADD_DESC(mm_desc_12);
 #ifdef HAVE_LAKKA
@@ -15152,10 +15904,14 @@ static void settings_build_main_menu(
 #endif
 
             ADD_DESC(mm_desc_15);
+      /* MIDI, its first row, with a MIDI driver; Camera and its
+       * Preview, the rows after it, always */
       if (string_is_not_equal(settings->arrays.midi_driver, "null"))
-      {
-            ADD_DESC(mm_desc_16);
-      }
+         settings_list_add_desc(list, list_info, settings,
+               mm_desc_16, 1, &group_info, &subgroup_info, parent_group);
+      settings_list_add_desc(list, list_info, settings,
+            mm_desc_16 + 1, (unsigned)ARRAY_SIZE(mm_desc_16) - 1,
+            &group_info, &subgroup_info, parent_group);
 
       for (user = 0; user < MAX_USERS; user++)
          setting_append_list_input_player_options(list, list_info, parent_group, user);
@@ -15399,9 +16155,9 @@ static void settings_build_core(
 
          unsigned i, listing = 0;
 #ifndef HAVE_DYNAMIC
-         struct bool_entry bool_entries[11];
+         struct bool_entry bool_entries[12];
 #else
-         struct bool_entry bool_entries[10];
+         struct bool_entry bool_entries[11];
 #endif
          START_GROUP(list, list_info, &group_info,
                msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CORE_SETTINGS), parent_group);
@@ -15492,6 +16248,12 @@ static void settings_build_core(
             bool_entries[listing].flags      |= SD_FLAG_DEFAULT_VALUE;
          listing++;
 #endif
+         bool_entries[listing].target         = &settings->bools.core_firmware_notification_enable;
+         bool_entries[listing].name_enum_idx  = MENU_ENUM_LABEL_CORE_FIRMWARE_NOTIFICATION_ENABLE;
+         bool_entries[listing].SHORT_enum_idx = MENU_ENUM_LABEL_VALUE_CORE_FIRMWARE_NOTIFICATION_ENABLE;
+         bool_entries[listing].flags          = SD_FLAG_DEFAULT_VALUE;
+         listing++;
+
          /* Iterate the filled count, not the array capacity:
           * the capacities above are upper bounds and iterating
           * ARRAY_SIZE registered one setting from uninitialized
@@ -16460,7 +17222,7 @@ static void settings_build_cheat_search(
 }
 
 #ifdef HAVE_VIDEO_WINDOWS
-/* Screens 2 and up: where each one goes, and on which display */
+/* Each screen's display, then the menu's */
 static void setting_append_list_video_screen_windows(
       settings_t *settings,
       rarch_setting_t **list, rarch_setting_info_t *list_info,
@@ -16469,58 +17231,191 @@ static void setting_append_list_video_screen_windows(
       const char *parent_group)
 {
    unsigned screen;
-   for (screen = 1; screen < RETRO_VIDEO_VIEWS_MAX; screen++)
+   for (screen = 0; screen < RETRO_VIDEO_VIEWS_MAX; screen++)
    {
       char name[64];
       char label[64];
 
       snprintf(name, sizeof(name),
-            MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MODE_STR, screen + 1);
+            MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY_STR, screen + 1);
       snprintf(label, sizeof(label), msg_hash_to_str(
-               MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_WINDOW_MODE), screen + 1);
-      CONFIG_UINT_ALT(
+               MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_DISPLAY), screen + 1);
+      CONFIG_STRING_ALT(
             list, list_info,
-            &settings->uints.video_screen_window_mode[screen],
+            settings->arrays.video_screen_display[screen],
+            sizeof(settings->arrays.video_screen_display[screen]),
             name,
             label,
-            VIDEO_WINDOW_SEPARATE,
+            "",
             group_info,
             subgroup_info,
             parent_group,
             general_write_handler,
             general_read_handler);
+      /* Values from the platform's list, as the theme row has its own */
+      (*list)[list_info->index - 1].type         = ST_STRING_OPTIONS;
+      (*list)[list_info->index - 1].ui_type      = ST_UI_TYPE_STRING_COMBOBOX;
+      (*list)[list_info->index - 1].aux.values   = setting_video_screen_display_list;
       (*list)[list_info->index - 1].index_offset = screen;
-      SETTINGS_ACTION_SET(ok, &(*list)[list_info->index - 1], &setting_action_ok_uint)
-      SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_video_screen_window_mode)
-      menu_settings_list_current_add_range(list, list_info, 0, VIDEO_WINDOW_HIDDEN, 1.0, true, true);
+      SETTINGS_ACTION_SET(left, &(*list)[list_info->index - 1], &setting_string_action_left_video_screen_display)
+      SETTINGS_ACTION_SET(right, &(*list)[list_info->index - 1], &setting_string_action_right_video_screen_display)
+      SETTINGS_ACTION_SET(ok, &(*list)[list_info->index - 1], &setting_string_action_ok_video_screen_display)
+      SETTINGS_ACTION_SET(start, &(*list)[list_info->index - 1], &setting_string_action_start_video_screen_display)
+      SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_video_screen_display)
       MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_IDX_PTR(list, list_info,
-            (enum msg_hash_enums)(MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MODE + screen));
+            (enum msg_hash_enums)(MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY + screen));
+
+#ifndef ANDROID
+      snprintf(name, sizeof(name),
+            MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS_STR, screen + 1);
+      snprintf(label, sizeof(label), msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SETTINGS), screen + 1);
+      CONFIG_ACTION_ALT(list, list_info, name, label,
+            group_info, subgroup_info, parent_group);
+      (*list)[list_info->index - 1].index_offset = screen;
+      MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_IDX_PTR(list, list_info,
+            (enum msg_hash_enums)
+            (MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS + screen));
 
       snprintf(name, sizeof(name),
-            MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MONITOR_STR, screen + 1);
+            MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_FULLSCREEN_STR, screen + 1);
       snprintf(label, sizeof(label), msg_hash_to_str(
-               MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_WINDOW_MONITOR), screen + 1);
+               MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_WINDOW_FULLSCREEN),
+            screen + 1);
+      CONFIG_BOOL_ALT(
+            list, list_info,
+            &settings->bools.video_screen_window_fullscreen[screen],
+            name,
+            label,
+            false,
+            MENU_ENUM_LABEL_VALUE_OFF,
+            MENU_ENUM_LABEL_VALUE_ON,
+            group_info,
+            subgroup_info,
+            parent_group,
+            general_write_handler,
+            general_read_handler,
+            SD_FLAG_NONE);
+      (*list)[list_info->index - 1].index_offset = screen;
+      MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_IDX_PTR(list, list_info,
+            (enum msg_hash_enums)
+            (MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_FULLSCREEN + screen));
+
+      snprintf(name, sizeof(name),
+            MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_WIDTH_STR, screen + 1);
+      snprintf(label, sizeof(label), msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_WINDOW_WIDTH), screen + 1);
       CONFIG_UINT_ALT(
             list, list_info,
-            &settings->uints.video_screen_window_monitor[screen],
+            &setting_video_screen_window_wh[screen][0],
             name,
             label,
             0,
             group_info,
             subgroup_info,
             parent_group,
-            general_write_handler,
-            general_read_handler);
+            setting_video_screen_window_wh_change,
+            setting_video_screen_window_read);
       (*list)[list_info->index - 1].index_offset = screen;
-      SETTINGS_ACTION_SET(left, &(*list)[list_info->index - 1], &setting_action_left_video_screen_window_monitor)
-      SETTINGS_ACTION_SET(right, &(*list)[list_info->index - 1], &setting_action_right_video_screen_window_monitor)
-      SETTINGS_ACTION_SET(sel, &(*list)[list_info->index - 1], &setting_action_right_video_screen_window_monitor)
-      SETTINGS_ACTION_SET(ok, &(*list)[list_info->index - 1], &setting_action_ok_video_screen_window_monitor)
-      SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_video_screen_window_monitor)
-      menu_settings_list_current_add_range(list, list_info, 0, VIDEO_WINDOW_DISPLAYS_MAX, 1.0, true, true);
+      menu_settings_list_current_add_range(list, list_info,
+            0, VIDEO_SCALE_DIM_MAX, 10, true, true);
+      SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_video_screen_window_size)
       MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_IDX_PTR(list, list_info,
-            (enum msg_hash_enums)(MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MONITOR + screen));
+            (enum msg_hash_enums)
+            (MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_WIDTH + screen));
+
+      snprintf(name, sizeof(name),
+            MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_HEIGHT_STR, screen + 1);
+      snprintf(label, sizeof(label), msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_WINDOW_HEIGHT), screen + 1);
+      CONFIG_UINT_ALT(
+            list, list_info,
+            &setting_video_screen_window_wh[screen][1],
+            name,
+            label,
+            0,
+            group_info,
+            subgroup_info,
+            parent_group,
+            setting_video_screen_window_wh_change,
+            setting_video_screen_window_read);
+      (*list)[list_info->index - 1].index_offset = screen;
+      menu_settings_list_current_add_range(list, list_info,
+            0, VIDEO_SCALE_DIM_MAX, 10, true, true);
+      SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_video_screen_window_size)
+      MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_IDX_PTR(list, list_info,
+            (enum msg_hash_enums)
+            (MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_HEIGHT + screen));
+
+      snprintf(name, sizeof(name),
+            MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_X_STR, screen + 1);
+      snprintf(label, sizeof(label), msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_WINDOW_X), screen + 1);
+      CONFIG_INT_ALT(
+            list, list_info,
+            &setting_video_screen_window_xy[screen][0],
+            name,
+            label,
+            0,
+            group_info,
+            subgroup_info,
+            parent_group,
+            setting_video_screen_window_xy_change,
+            setting_video_screen_window_read);
+      (*list)[list_info->index - 1].index_offset = screen;
+      menu_settings_list_current_add_range(list, list_info,
+            VIDEO_POS_MIN, VIDEO_POS_MAX, 10, true, true);
+      SETTINGS_ACTION_SET(start, &(*list)[list_info->index - 1], &setting_video_screen_window_xy_start)
+      SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_video_screen_window_pos)
+      MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_IDX_PTR(list, list_info,
+            (enum msg_hash_enums)
+            (MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_X + screen));
+
+      snprintf(name, sizeof(name),
+            MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_Y_STR, screen + 1);
+      snprintf(label, sizeof(label), msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_WINDOW_Y), screen + 1);
+      CONFIG_INT_ALT(
+            list, list_info,
+            &setting_video_screen_window_xy[screen][1],
+            name,
+            label,
+            0,
+            group_info,
+            subgroup_info,
+            parent_group,
+            setting_video_screen_window_xy_change,
+            setting_video_screen_window_read);
+      (*list)[list_info->index - 1].index_offset = screen;
+      menu_settings_list_current_add_range(list, list_info,
+            VIDEO_POS_MIN, VIDEO_POS_MAX, 10, true, true);
+      SETTINGS_ACTION_SET(start, &(*list)[list_info->index - 1], &setting_video_screen_window_xy_start)
+      SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_video_screen_window_pos)
+      MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_IDX_PTR(list, list_info,
+            (enum msg_hash_enums)
+            (MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_Y + screen));
+#endif
    }
+
+   CONFIG_STRING(
+         list, list_info,
+         settings->arrays.video_menu_display,
+         sizeof(settings->arrays.video_menu_display),
+         MENU_ENUM_LABEL_VIDEO_MENU_DISPLAY,
+         MENU_ENUM_LABEL_VALUE_VIDEO_MENU_DISPLAY,
+         "",
+         group_info,
+         subgroup_info,
+         parent_group,
+         general_write_handler,
+         general_read_handler);
+   (*list)[list_info->index - 1].type       = ST_STRING_OPTIONS;
+   (*list)[list_info->index - 1].ui_type    = ST_UI_TYPE_STRING_COMBOBOX;
+   (*list)[list_info->index - 1].aux.values = setting_video_menu_display_list;
+   SETTINGS_ACTION_SET(left, &(*list)[list_info->index - 1], &setting_string_action_left_video_screen_display)
+   SETTINGS_ACTION_SET(right, &(*list)[list_info->index - 1], &setting_string_action_right_video_screen_display)
+   SETTINGS_ACTION_SET(ok, &(*list)[list_info->index - 1], &setting_string_action_ok_video_screen_display)
+   SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_video_screen_display)
 }
 #endif
 
@@ -16577,6 +17472,16 @@ static void settings_build_video(
 
             ADD_DESC(vid_desc_3);
          }
+#endif
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+         /* Any video driver: HW cores force Vulkan under gl too. The
+          * desktop asks the loader at Vulkan init instead. */
+#ifdef ANDROID
+         if (vulkan_custom_driver_supported())
+            ADD_DESC(vulkan_driver_desc);
+#else
+         ADD_DESC(vulkan_driver_desc);
+#endif
 #endif
 
 #ifdef HAVE_D3D10
@@ -17439,6 +18344,8 @@ static void settings_build_recording(
             update_streaming_url_write_handler,
             general_read_handler);
             SETTINGS_ACTION_SET(ok, &(*list)[list_info->index - 1], &setting_action_ok_uint)
+            SETTINGS_ACTION_SET(left, &(*list)[list_info->index - 1], &setting_uint_action_left_streaming_mode)
+            SETTINGS_ACTION_SET(right, &(*list)[list_info->index - 1], &setting_uint_action_right_streaming_mode)
             SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_streaming_mode)
          menu_settings_list_current_add_range(list, list_info, 0, STREAMING_MODE_CUSTOM, 1, true, true);
 
@@ -19561,10 +20468,9 @@ static void settings_build_privacy(
       START_SUB_GROUP(list, list_info, "State",
             &group_info, &subgroup_info, parent_group);
 
-      if (string_is_not_equal(settings->arrays.camera_driver, "null"))
-      {
+      /* Settings > Camera offers these whatever the driver, so a
+       * driver can be picked and the camera allowed together */
             ADD_DESC(privacy_desc_0);
-      }
 
 #ifdef HAVE_DISCORD
             ADD_DESC(privacy_desc_1);
@@ -19800,7 +20706,7 @@ static void settings_build_smbclient(
          &group_info,
          &subgroup_info,
          parent_group,
-         NULL,
+         general_write_handler,
          NULL);
       SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_ALLOW_INPUT);
 
@@ -19814,7 +20720,7 @@ static void settings_build_smbclient(
          &group_info,
          &subgroup_info,
          parent_group,
-         NULL,
+         general_write_handler,
          NULL);
       SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_ALLOW_INPUT);
 
@@ -19828,7 +20734,7 @@ static void settings_build_smbclient(
          &group_info,
          &subgroup_info,
          parent_group,
-         NULL,
+         general_write_handler,
          NULL);
       SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_ALLOW_INPUT);
 
@@ -19842,7 +20748,7 @@ static void settings_build_smbclient(
          &group_info,
          &subgroup_info,
          parent_group,
-         NULL,
+         general_write_handler,
          NULL);
       SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_ALLOW_INPUT);
 
@@ -19856,7 +20762,7 @@ static void settings_build_smbclient(
          &group_info,
          &subgroup_info,
          parent_group,
-         NULL,
+         general_write_handler,
          NULL);
       SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_ALLOW_INPUT);
       SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], setting_get_string_representation_smb_password)
@@ -19871,7 +20777,7 @@ static void settings_build_smbclient(
          &group_info,
          &subgroup_info,
          parent_group,
-         NULL,
+         general_write_handler,
          NULL);
       SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_ALLOW_INPUT);
 
@@ -19887,7 +20793,7 @@ static void settings_build_smbclient(
    CONFIG_STRING(list, list_info, settings->arrays.field,                \
          sizeof(settings->arrays.field), MENU_ENUM_LABEL_##T,            \
          MENU_ENUM_LABEL_VALUE_##T, "", &group_info, &subgroup_info,     \
-         parent_group, NULL, NULL);                                      \
+         parent_group, general_write_handler, NULL);                     \
    SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_ALLOW_INPUT)
 #define NFS_UINT(field, T, def, mn, mx)                                  \
    CONFIG_UINT(list, list_info, &settings->uints.field,                  \
@@ -20363,6 +21269,9 @@ static const settings_desc_table_t settings_desc_registry[] = {
 #endif
 #ifdef HAVE_VULKAN
    { vid_desc_3, (uint16_t)ARRAY_SIZE(vid_desc_3) },
+#endif
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+   { vulkan_driver_desc, (uint16_t)ARRAY_SIZE(vulkan_driver_desc) },
 #endif
 #ifdef HAVE_D3D10
    { vid_desc_4, (uint16_t)ARRAY_SIZE(vid_desc_4) },

@@ -17,6 +17,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <retro_miscellaneous.h>
@@ -146,6 +147,7 @@ const struct win32_lang_pair win32_lang_pairs[] =
    {0x12,   RETRO_LANGUAGE_KOREAN},
    {0x11,   RETRO_LANGUAGE_JAPANESE},
    {0x10,   RETRO_LANGUAGE_ITALIAN},
+   {0xd,    RETRO_LANGUAGE_HEBREW},
    {0xc,    RETRO_LANGUAGE_FRENCH},
    {0xa,    RETRO_LANGUAGE_SPANISH},
    {0x9,    RETRO_LANGUAGE_ENGLISH},
@@ -1354,7 +1356,11 @@ static void frontend_win32_env_get(int *argc, char *argv[],
 #define RARCH_QUICK_EDIT_MODE 0x0040
 #define RARCH_EXTENDED_FLAGS  0x0080
 
+#define RARCH_ATTACH_PARENT_PROCESS ((DWORD)-1)
+
 typedef HWND (WINAPI *get_console_window_t)(void);
+/* Windows XP on; an SDK targeting older Windows does not declare it */
+typedef BOOL (WINAPI *attach_console_t)(DWORD);
 
 static void frontend_win32_attach_console(void)
 {
@@ -1387,11 +1393,15 @@ static void frontend_win32_attach_console(void)
    if (need_stdout || need_stderr)
    {
       HWND fg = GetForegroundWindow();
-      if (!AttachConsole(ATTACH_PARENT_PROCESS) && AllocConsole())
+      HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
+      attach_console_t attach = kernel32
+         ? (attach_console_t)GetProcAddress(kernel32, "AttachConsole")
+         : NULL;
+      if (     !(attach && attach(RARCH_ATTACH_PARENT_PROCESS))
+            && AllocConsole())
       {
          /* A selection in the window would block every log write */
          DWORD mode, pid = 0;
-         HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
          get_console_window_t get_window = kernel32
             ? (get_console_window_t)GetProcAddress(kernel32,
                   "GetConsoleWindow")
@@ -1674,12 +1684,12 @@ static bool create_win32_process(char* cmd, const char * input)
       DWORD dummy;
       HANDLE wr;
       size_t input_len = strlen(input);
-      if (!CreatePipe(&rd, &wr, NULL, input_len))
+      if (!CreatePipe(&rd, &wr, NULL, (DWORD)input_len))
          return false;
 
       SetHandleInformation(rd, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
 
-      WriteFile(wr, input, input_len, &dummy, NULL);
+      WriteFile(wr, input, (DWORD)input_len, &dummy, NULL);
       CloseHandle(wr);
 
       si.dwFlags    |= STARTF_USESTDHANDLES;
@@ -1898,6 +1908,58 @@ frontend_ctx_driver_t frontend_ctx_win32 = {
    NULL                             /* set_power_plan      */
 #endif
 };
+
+#if !defined(_XBOX) && !defined(__WINRT__)
+#include <shellapi.h>
+
+int frontend_win32_main(int argc, char *argv[],
+      int (*entry)(int, char *[], void *))
+{
+   char **utf8_argv;
+   int i;
+   int result = 1;
+#if !defined(LEGACY_WIN32)
+   LPWSTR *wide_argv = NULL;
+#ifdef LEGACY_WIN32_RUNTIME
+   if (!win32_needs_local_encoding())
+#endif
+   {
+      wide_argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+      if (!wide_argv)
+         return 1;
+   }
+#endif
+   utf8_argv = (char**)calloc((size_t)argc + 1, sizeof(*utf8_argv));
+   if (utf8_argv)
+   {
+      for (i = 0; i < argc; i++)
+      {
+#if !defined(LEGACY_WIN32)
+         if (wide_argv)
+            utf8_argv[i] = *wide_argv[i]
+               ? utf16_to_utf8_string_alloc(wide_argv[i])
+               : (char*)calloc(1, 1);
+         else
+#endif
+            utf8_argv[i] = *argv[i]
+               ? local_to_utf8_string_alloc(argv[i])
+               : (char*)calloc(1, 1);
+         if (!utf8_argv[i])
+            break;
+      }
+      if (i == argc)
+         result = entry(argc, utf8_argv, NULL);
+      for (i = 0; i < argc; i++)
+         free(utf8_argv[i]);
+      free(utf8_argv);
+   }
+#if !defined(LEGACY_WIN32)
+   if (wide_argv)
+      LocalFree(wide_argv);
+#endif
+   return result;
+}
+#endif
 
 /* Windows GUI-subsystem entry point.
  *

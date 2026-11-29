@@ -63,6 +63,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <signal.h>
 
 #include <boolean.h>
 #include <dynamic/dylib.h>
@@ -96,6 +97,8 @@
 #include "../../../playlist.h"
 #include "../../../paths.h"
 #include "../../../content.h"
+#include "../../../runtime_file.h"
+#include "../../../core_info.h"
 #include "../../../defaults.h"
 #include "../../../input/input_driver.h"
 #include "../../../runahead.h"
@@ -1540,12 +1543,28 @@ static void lane_queue_survives(void)
  * the close unloads the library), and the wait is spent in the frame
  * loop - frames presented, retro_run never entered - rather than
  * blocking inside one frame. */
+/* Frames a close or quit waits with the save held inside the core */
+#define SAVE_HELD_FRAMES 3
+/* A close or quit that has not ended in this long never will */
+#define SAVE_WAIT_MAX_USEC 60000000
+
+static void core_hold_serialize(unsigned on)
+{
+   dylib_t lib = runloop_state_get_ptr()->lib_handle;
+   void (*fn)(unsigned) = lib
+      ? (void (*)(unsigned))dylib_proc(lib, "harness_core_hold_serialize")
+      : NULL;
+   if (fn)
+      fn(on);
+}
+
 static void lane_close_waits_for_save(void)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
    unsigned had = failures;
    unsigned i, runs_at_wait = 0, presented_waiting = 0, waited = 0;
-   bool ran_while_closing = false;
+   bool ran_while_closing = false, held = false;
+   retro_time_t deadline;
    settings_t *settings = config_get_ptr();
 
    /* The core runs (menu closed) so a save can be taken. */
@@ -1553,6 +1572,23 @@ static void lane_close_waits_for_save(void)
       command_event(CMD_EVENT_MENU_TOGGLE, NULL);
    pump(2);
    CHECK(core_is_up() && !menu_is_up(), "not running the core");
+
+   /* A background save on the threaded queue serializes on a worker,
+    * where the harness core holds it: the save is in flight when the
+    * close comes however fast the machine writes it. */
+   configuration_set_bool(settings,
+         settings->bools.threaded_data_runloop_enable, true);
+   task_queue_set_threaded();
+   task_queue_check();
+   if (task_queue_is_threaded())
+   {
+      set_save_state_in_background(true);
+      core_hold_serialize(1);
+      held = true;
+   }
+   else
+      fprintf(stderr, "[note] close-waits-for-save lane: no threaded "
+            "queue, the save is not held\n");
 
    configuration_set_int(settings, settings->ints.state_slot, 0);
    CHECK(command_event(CMD_EVENT_SAVE_STATE, NULL), "save state not started");
@@ -1566,9 +1602,11 @@ static void lane_close_waits_for_save(void)
 
    /* The save is written under the per-frame I/O window, so the frames
     * it takes follow the machine's speed: a dozen on a release build,
-    * some five hundred under TSan.  The bound only stops a close that
-    * never ends. */
-   for (i = 0; i < 20000 && runloop_is_content_switching(); i++)
+    * some five hundred under TSan.  The bound is time, as the frames
+    * are not paced; it only stops a close that never ends. */
+   deadline = cpu_features_get_time_usec() + SAVE_WAIT_MAX_USEC;
+   for (i = 0;    cpu_features_get_time_usec() < deadline
+               && runloop_is_content_switching(); i++)
    {
       unsigned before = presented;
       pump(1);
@@ -1584,8 +1622,23 @@ static void lane_close_waits_for_save(void)
          presented_waiting += presented - before;
          CHECK(!content_save_state_in_progress(NULL) || hook_installed(),
                "drivers rebuilt while the close was still waiting");
+         if (held && waited == SAVE_HELD_FRAMES)
+         {
+            CHECK(core_export("harness_core_serialize_held"),
+                  "the save was not inside the core while the close "
+                  "waited");
+            core_hold_serialize(0);
+            held = false;
+         }
       }
    }
+   /* Never leave a worker inside the core */
+   core_hold_serialize(0);
+   set_save_state_in_background(false);
+   configuration_set_bool(settings,
+         settings->bools.threaded_data_runloop_enable, false);
+   task_queue_unset_threaded();
+   task_queue_check();
    CHECK(!runloop_is_content_switching(), "the close did not finish");
    CHECK(waited >= 1, "the close never waited for the save (%u frames)", waited);
    CHECK(presented_waiting >= 1,
@@ -1612,6 +1665,129 @@ static void lane_close_waits_for_save(void)
             "%u presented)\n", waited, presented_waiting);
 }
 
+#if defined(HAVE_DYNAMIC) && defined(HAVE_MENU)
+/* Whether the menu's current list holds an entry labelled @label */
+static bool menu_list_has_label(const char *label)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   menu_list_t *menu_list     = menu_st->entries.list;
+   file_list_t *buf           = menu_list
+      ? MENU_LIST_GET_SELECTION(menu_list, 0) : NULL;
+   size_t i;
+   if (!buf)
+      return false;
+   for (i = 0; i < buf->size; i++)
+      if (string_is_equal(buf->list[i].label, label))
+         return true;
+   return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Lane: a waiting close leaves no core on the Main Menu              */
+/* ------------------------------------------------------------------ */
+
+/* Close Content on a core no one loaded by hand (a playlist launch
+ * leaves no last core), while a save is still being written: the
+ * menu is up and populated through the frames the close waits, with
+ * the old core's system information still standing.  Once the close
+ * is through no core is loaded, and the Main Menu offers Load Core,
+ * not Unload Core. */
+static void lane_close_waits_main_menu(void)
+{
+   struct menu_state *menu_st  = menu_state_get_ptr();
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   settings_t *settings        = config_get_ptr();
+   unsigned had = failures;
+   unsigned i, waited = 0;
+   bool held = false, stale_seen = false;
+   retro_time_t deadline;
+
+   if (menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   pump(2);
+   CHECK(core_is_up() && !menu_is_up(), "not running the core");
+
+   configuration_set_bool(settings,
+         settings->bools.threaded_data_runloop_enable, true);
+   task_queue_set_threaded();
+   task_queue_check();
+   if (task_queue_is_threaded())
+   {
+      set_save_state_in_background(true);
+      core_hold_serialize(1);
+      held = true;
+   }
+
+   configuration_set_int(settings, settings->ints.state_slot, 0);
+   CHECK(command_event(CMD_EVENT_SAVE_STATE, NULL), "save state not started");
+
+   open_menu();
+   path_clear(RARCH_PATH_CORE_LAST);
+   menu_st->flags |= MENU_ST_FLAG_PENDING_CLOSE_CONTENT;
+   pump(1);
+   CHECK(runloop_is_content_switching(), "the close did not start a staged load");
+
+   deadline = cpu_features_get_time_usec() + SAVE_WAIT_MAX_USEC;
+   for (i = 0;    cpu_features_get_time_usec() < deadline
+               && runloop_is_content_switching(); i++)
+   {
+      pump(1);
+      if (runloop_is_content_closing())
+      {
+         waited++;
+         if (menu_list_has_label(MENU_ENUM_LABEL_CORE_LIST_UNLOAD_STR))
+            stale_seen = true;
+         if (held && waited == SAVE_HELD_FRAMES)
+         {
+            core_hold_serialize(0);
+            held = false;
+         }
+      }
+   }
+   core_hold_serialize(0);
+   set_save_state_in_background(false);
+   configuration_set_bool(settings,
+         settings->bools.threaded_data_runloop_enable, false);
+   task_queue_unset_threaded();
+   task_queue_check();
+   CHECK(!runloop_is_content_switching(), "the close did not finish");
+   pump(3);
+
+   CHECK(!(runloop_st->system.info.library_name
+            && *runloop_st->system.info.library_name),
+         "a core is still named after the close (\"%s\")",
+         runloop_st->system.info.library_name);
+   CHECK(!menu_list_has_label(MENU_ENUM_LABEL_CORE_LIST_UNLOAD_STR),
+         "the Main Menu offers Unload Core with no core loaded "
+         "(%u frames waited, listed while waiting: %d)",
+         waited, (int)stale_seen);
+   CHECK(menu_list_has_label(MENU_ENUM_LABEL_CORE_LIST_STR),
+         "the Main Menu does not offer Load Core after the close");
+
+   /* Back on the harness core for the lanes after this one */
+   {
+      content_ctx_info_t content_info = {0};
+      struct load_frame log[LOAD_FRAMES];
+      unsigned n;
+      path_set(RARCH_PATH_CORE, core_path);
+      path_set(RARCH_PATH_CORE_LAST, core_path);
+      CHECK(task_push_start_dummy_core(&content_info),
+            "the dummy session was not started");
+      n = run_load(log, LOAD_FRAMES);
+      CHECK(n < LOAD_FRAMES, "the dummy session did not come up");
+      CHECK(task_push_start_current_core(&content_info),
+            "Start Core not started");
+      n = run_load(log, LOAD_FRAMES);
+      CHECK(n < LOAD_FRAMES && core_is_up(), "Start Core did not go through");
+      pump(1);
+   }
+
+   if (failures == had)
+      fprintf(stderr, "[pass] close-waits-main-menu lane (%u frames "
+            "waited)\n", waited);
+}
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Lane: a quit waits for a save in flight, presenting                */
 /* ------------------------------------------------------------------ */
@@ -1635,7 +1811,8 @@ static void lane_quit_waits_for_save(void)
    settings_t *settings        = config_get_ptr();
    unsigned had = failures;
    unsigned i, runs_at_quit, presented_waiting = 0, waited = 0;
-   bool shutdown_early = false;
+   bool shutdown_early = false, held = false, armed = false, seen_held = false;
+   retro_time_t deadline;
    int ret = 1;
 
    if (menu_is_up())
@@ -1651,6 +1828,24 @@ static void lane_quit_waits_for_save(void)
             sizeof(state_dir));
       path_mkdir(state_dir);
    }
+   /* As in the close lane: a background save on the threaded queue,
+    * held inside the core, so the quit finds it in flight however fast
+    * the machine writes it. */
+   configuration_set_bool(settings,
+         settings->bools.threaded_data_runloop_enable, true);
+   task_queue_set_threaded();
+   task_queue_check();
+   if (task_queue_is_threaded())
+   {
+      set_save_state_in_background(true);
+      core_hold_serialize(1);
+      held  = true;
+      armed = true;
+   }
+   else
+      fprintf(stderr, "[note] quit-waits-for-save lane: no threaded "
+            "queue, the save is not held\n");
+
    /* The slot's file exists from the lanes before, so the save first
     * loads it into the undo buffer and is only pushed once that load
     * is through: the quit has to wait for the pair. */
@@ -1667,9 +1862,13 @@ static void lane_quit_waits_for_save(void)
    CHECK(!(runloop_st->flags & RUNLOOP_FLAG_SHUTDOWN_INITIATED),
          "shutdown began before the save was written");
 
-   /* As the main loop drives it, the queue checked after each frame;
-    * the bound only stops a quit that never ends. */
-   for (i = 0; i < 20000; i++)
+   /* As the main loop drives it, the queue checked after each frame.
+    * The bound is time, not frames: this loop's frames are not paced,
+    * and a threaded queue's tasks take what time they take - a
+    * hundred thousand frames go by in the 100 ms the save needs. It
+    * only stops a quit that never ends. */
+   deadline = cpu_features_get_time_usec() + SAVE_WAIT_MAX_USEC;
+   for (i = 0; cpu_features_get_time_usec() < deadline; i++)
    {
       unsigned before = presented;
       ret = runloop_iterate();
@@ -1680,7 +1879,25 @@ static void lane_quit_waits_for_save(void)
       presented_waiting += presented - before;
       if (runloop_st->flags & RUNLOOP_FLAG_SHUTDOWN_INITIATED)
          shutdown_early = true;
+      /* The save reaches the core once its backup load is through:
+       * held there for some frames, then let go. */
+      if (held && waited >= SAVE_HELD_FRAMES
+            && core_export("harness_core_serialize_held"))
+      {
+         seen_held = true;
+         core_hold_serialize(0);
+         held = false;
+      }
    }
+   /* Never leave a worker inside the core */
+   core_hold_serialize(0);
+   CHECK(!armed || seen_held,
+         "the save was never inside the core while the quit waited");
+   set_save_state_in_background(false);
+   configuration_set_bool(settings,
+         settings->bools.threaded_data_runloop_enable, false);
+   task_queue_unset_threaded();
+   task_queue_check();
    CHECK(ret == -1, "the loop did not end after the save (%u frames)", waited);
    CHECK(waited >= 1, "the quit never waited for the save (%u frames)", waited);
    CHECK(presented_waiting >= 1,
@@ -2393,6 +2610,58 @@ static void lane_replay_reply(const char *dir)
    pump(2);
 
    remove(path);
+
+   /* Auto-index with a limit: each recording counts on from the
+    * highest slot on disk and, once it has started, deletes the
+    * lowest slot past the limit - never the one it records. */
+   {
+      static const unsigned fixture[] = {0, 1, 2};
+      char other[PATH_MAX_LENGTH];
+      unsigned i;
+      FILE *file;
+      for (i = 0; i < 3; i++)
+      {
+         runloop_get_replay_path(path, sizeof(path), fixture[i]);
+         if ((file = fopen(path, "wb")))
+         {
+            fputc(0x52, file);
+            fclose(file);
+         }
+      }
+      snprintf(other, sizeof(other), "%s/other.replay0", dir);
+      if ((file = fopen(other, "wb")))
+      {
+         fputc(0x52, file);
+         fclose(file);
+      }
+      configuration_set_bool(settings, settings->bools.replay_auto_index, true);
+      settings->uints.replay_max_keep = 2;
+      command_event_set_replay_auto_index(settings);
+      CHECK(settings->ints.replay_slot == 2,
+            "replay prune: auto-index found slot %d, not 2",
+            settings->ints.replay_slot);
+      for (i = 0; i < 2; i++)
+      {
+         CHECK(command_event(CMD_EVENT_RECORD_REPLAY, NULL),
+               "replay prune: recording %u did not start", i);
+         pump(10);
+         command_event(CMD_EVENT_HALT_REPLAY, NULL);
+         pump(2);
+      }
+      for (i = 0; i <= 4; i++)
+      {
+         runloop_get_replay_path(path, sizeof(path), i);
+         CHECK(path_is_valid(path) == (i >= 2),
+               "replay prune: slot %u %s", i,
+               i >= 2 ? "was deleted" : "is past the limit and kept");
+         remove(path);
+      }
+      CHECK(path_is_valid(other), "replay prune: another game's replay went");
+      remove(other);
+      settings->uints.replay_max_keep = 0;
+      configuration_set_bool(settings, settings->bools.replay_auto_index, false);
+   }
+
    runloop_st->name.replay[0] = '\0';
    if (failures == had)
       fprintf(stderr, "[pass] replay-reply lane (answered after %u frames)\n", n);
@@ -2457,6 +2726,10 @@ static void lane_state_slot_reply(void)
  * case fires Load State as the hotkey does and runs frames until the
  * core has unserialized the state; a load is a few frames' work. */
 #define STATE_LOAD_MAX_FRAMES 30
+/* The harness's frames take microseconds and the load is the task
+ * thread's work: on a busy machine the bound is that many frames of
+ * a display's instead. */
+#define STATE_LOAD_MAX_USEC (STATE_LOAD_MAX_FRAMES * 16667)
 
 static void core_mark_state(unsigned mark)
 {
@@ -2502,16 +2775,59 @@ static bool state_save_marked(unsigned mark)
 static unsigned state_load_frames(unsigned mark)
 {
    unsigned n;
+   retro_time_t start, held = 0;
    /* the core runs on with another mark until the load lands */
    core_mark_state((mark + 1) & 0xff);
    command_event(CMD_EVENT_LOAD_STATE, NULL);
-   for (n = 1; n <= STATE_LOAD_MAX_FRAMES; n++)
+   start = cpu_features_get_time_usec();
+   for (n = 1; ; n++)
    {
+      retro_time_t now;
       pump(1);
       if (core_export_ul("harness_core_state_loaded") == mark)
-         return n;
+         return n < STATE_LOAD_MAX_FRAMES ? n : STATE_LOAD_MAX_FRAMES;
+      now = cpu_features_get_time_usec();
+      /* held behind a save still writing, the load has not begun: its
+       * frames are those after the save, which has a minute */
+      if (content_save_state_in_progress(NULL))
+      {
+         if (now - start > 60000000)
+            break;
+         held  = now - start;
+         n     = 0;
+      }
+      else if (  n >= STATE_LOAD_MAX_FRAMES
+            && now - start - held > STATE_LOAD_MAX_USEC)
+         break;
    }
    return 0;
+}
+
+static bool state_task_done(retro_task_t *task, void *user_data)
+{
+   (void)user_data;
+   return (task_get_flags(task) & RETRO_TASK_FLG_FINISHED) != 0;
+}
+
+/* Waits, running no frame, until the task thread is through with the
+ * state task in flight: finished, its callback still to come. */
+static bool state_task_wait_done(void)
+{
+   task_finder_data_t find;
+   unsigned i;
+   find.func     = state_task_done;
+   find.userdata = NULL;
+   for (i = 0; i < 5000; i++)
+   {
+      if (task_queue_find(&find))
+      {
+         /* and off the thread's hands */
+         retro_sleep(20);
+         return true;
+      }
+      retro_sleep(1);
+   }
+   return false;
 }
 
 static void lane_state_load_latency(void)
@@ -2524,7 +2840,8 @@ static void lane_state_load_latency(void)
    static const char *const cases[] = {
       "after the save", "beside the save's thumbnail",
       "beside a screenshot", "after a video reinit",
-      "straight after Save State" };
+      "straight after Save State",
+      "between a save's backup load and the save" };
 
    run_harness_core();
    /* threaded tasks and compressed states, as most users run */
@@ -2540,18 +2857,25 @@ static void lane_state_load_latency(void)
    for (round = 0; round < 3; round++)
    {
       unsigned c;
-      for (c = 0; c < 5; c++)
+      for (c = 0; c < 6; c++)
       {
-         unsigned mark = 0x10 + round * 5 + c;
+         unsigned mark = 0x10 + round * 6 + c;
          configuration_set_bool(settings,
                settings->bools.savestate_thumbnail_enable, c == 1);
          /* the last: Load State in the same frame as Save State, the
           * save still writing - held behind it, it loads what it wrote */
-         if (c == 4)
+         if (c >= 4)
          {
             core_mark_state(mark);
             CHECK(command_event(CMD_EVENT_SAVE_STATE, NULL),
                   "the save was not taken (%s)", cases[c]);
+            /* the file is there, so the save starts by loading it for
+             * the undo: that load done on its thread and the save not
+             * yet pushed by its callback, no state task is running -
+             * pushed then, the load read the file the save replaces */
+            if (c == 5)
+               CHECK(state_task_wait_done(),
+                     "the save's backup load did not finish");
          }
          else
             CHECK(state_save_marked(mark), "the save did not finish (%s)",
@@ -3589,7 +3913,11 @@ static void lane_not_a_core(void)
 /* The Quick Menu's Close Content: the frame loop unloads the core,
  * which loads the dummy core - a staged load - and asks for the core
  * library to be loaded back afterwards, for Start Core.  That reload
- * must follow the dummy session, not land in the middle of it. */
+ * must follow the dummy session, not land in the middle of it.  With
+ * nothing to wait for, the old core closes in the frame the menu is
+ * flushed to the Main Menu, which is still owed a full populate: a
+ * header-only refresh leaves the menu driver in its Quick Menu state
+ * (Ozone hides its sidebar). */
 static void lane_close_content(void)
 {
    struct load_frame log[LOAD_FRAMES];
@@ -3608,6 +3936,11 @@ static void lane_close_content(void)
          "closing content did not start a staged load of the dummy core");
    CHECK(menu_st->flags & MENU_ST_FLAG_PENDING_RELOAD_CORE,
          "no core reload pending after the close");
+   CHECK(!runloop_st->system.info.library_name,
+         "the old core did not close in the frame of the close");
+   CHECK(   (menu_st->flags & MENU_ST_FLAG_ENTRIES_NEED_REFRESH)
+         && !(menu_st->flags & MENU_ST_FLAG_PREVENT_POPULATE),
+         "the Main Menu is not owed a full populate after the close");
 
    n = run_load(log, LOAD_FRAMES);
    CHECK(n < LOAD_FRAMES && !runloop_is_content_switching(),
@@ -3644,6 +3977,65 @@ static void lane_close_content(void)
 
    if (failures == had)
       fprintf(stderr, "[pass] close-content lane\n");
+}
+
+/* Close Content walks the menu stack back to a known parent; an
+ * entry without a label is stepped over, not walked forever.  The
+ * alarm turns a walk that never ends into a failure. */
+static void close_walk_hung(int sig)
+{
+   (void)sig;
+   fprintf(stderr, "FAIL %s: Close Content never left the menu stack "
+         "walk on an entry without a label\n", __FILE__);
+   _exit(1);
+}
+
+static void lane_close_unlabelled_stack(void)
+{
+   struct load_frame log[LOAD_FRAMES];
+   unsigned n;
+   unsigned had                = failures;
+   struct menu_state *menu_st  = menu_state_get_ptr();
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   file_list_t *stack;
+
+   open_menu();
+   stack = MENU_LIST_GET(menu_st->entries.list, 0);
+   CHECK(stack && stack->size, "no menu stack to close from");
+   if (!stack || !stack->size)
+      return;
+   /* The label may be lent from a read-only table: relabel, not free. */
+   file_list_set_label_at_offset(stack, stack->size - 1, "");
+   path_set(RARCH_PATH_CORE_LAST, core_path);
+
+   menu_st->flags |= MENU_ST_FLAG_PENDING_CLOSE_CONTENT;
+   signal(SIGALRM, close_walk_hung);
+   alarm(10);
+   pump(1);
+   alarm(0);
+   signal(SIGALRM, SIG_DFL);
+   CHECK(!(menu_st->flags & MENU_ST_FLAG_PENDING_CLOSE_CONTENT),
+         "the close was not taken");
+
+   n = run_load(log, LOAD_FRAMES);
+   CHECK(n < LOAD_FRAMES && !runloop_is_content_switching(),
+         "the close did not finish within %u frames", LOAD_FRAMES);
+   pump(2);
+
+   /* Start Core, to leave a core running as the lane before did. */
+   {
+      content_ctx_info_t content_info = {0};
+      CHECK(task_push_start_current_core(&content_info),
+            "Start Core was not started");
+      n = run_load(log, LOAD_FRAMES);
+      CHECK(n < LOAD_FRAMES && core_is_up()
+            && runloop_st->current_core_type != CORE_TYPE_DUMMY,
+            "Start Core did not go through");
+      runloop_iterate();
+   }
+
+   if (failures == had)
+      fprintf(stderr, "[pass] close-unlabelled-stack lane\n");
 }
 
 /* ------------------------------------------------------------------ */
@@ -3780,6 +4172,314 @@ static void lane_focus_follows_frames(void)
 
 /* ------------------------------------------------------------------ */
 
+#if defined(HAVE_DYNAMIC) && defined(HAVE_MENU)
+/* Focused producer/reader regressions run in their own frontend session. */
+static void review_core_info(void)
+{
+   char directory[PATH_MAX_LENGTH], id[256], path[PATH_MAX_LENGTH];
+   bool cache_supported = false;
+   FILE *file;
+   settings_t *settings = config_get_ptr();
+   fill_pathname_basedir(directory, core_path, sizeof(directory));
+   core_info_get_file_id(path_basename(core_path), id, sizeof(id));
+   snprintf(path, sizeof(path), "%s/%s.info", harness_dir, id);
+   file = fopen(path, "wb");
+   CHECK(file != NULL, "review: core info fixture could not be written");
+   if (!file)
+      return;
+   fputs("corename = \"content_load_harness\"\nsupports_no_game = \"true\"\n"
+         "savestate = \"true\"\nsavestate_support_level = \"deterministic\"\n", file);
+   fclose(file);
+   configuration_set_string(settings, settings->paths.directory_libretro, directory);
+   configuration_set_bool(settings, settings->bools.core_info_cache_enable, false);
+   configuration_set_bool(settings, settings->bools.show_hidden_files, false);
+   core_info_deinit_list();
+   CHECK(core_info_init_list(harness_dir, directory, "so|dll", false, false, &cache_supported)
+         && core_info_load(core_path), "review: real core info lookup failed");
+}
+
+static bool review_start_content(char *game, size_t size)
+{
+   content_ctx_info_t info = {0};
+   FILE *file;
+   settings_t *settings = config_get_ptr();
+   snprintf(game, size, "%s/review.bin", harness_dir);
+   file = fopen(game, "wb");
+   if (!file)
+      return false;
+   fputs("state review", file);
+   fclose(file);
+   configuration_set_bool(settings, settings->bools.savestate_thumbnail_enable, false);
+   configuration_set_bool(settings, settings->bools.savestate_file_compression, false);
+   configuration_set_bool(settings, settings->bools.sort_savestates_enable, false);
+   configuration_set_bool(settings, settings->bools.sort_savestates_by_content_enable, false);
+   set_save_state_in_background(false);
+   open_menu();
+   return task_push_load_content_with_new_core_from_menu(core_path, game,
+         &info, CORE_TYPE_PLAIN, NULL, NULL) && settle() && runloop_content_loaded();
+}
+
+static runtime_log_t *review_log_mode(const char *game, bool per_core)
+{
+   settings_t *settings = config_get_ptr();
+   return runtime_log_init(game, core_path, settings->paths.directory_runtime_log,
+         settings->paths.directory_playlist, per_core);
+}
+
+static runtime_log_t *review_log(const char *game)
+{
+   return review_log_mode(game, true);
+}
+
+static void lane_suspend_slot(bool aggregate)
+{
+   char game[600], other[600], runtime[600];
+   runtime_log_t *before, *after;
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   settings_t *settings = config_get_ptr();
+   content_ctx_info_t info = {0};
+   retro_time_t elapsed;
+   FILE *file;
+   unsigned i;
+   snprintf(runtime, sizeof(runtime), "%s/runtime", harness_dir);
+   configuration_set_string(settings, settings->paths.directory_runtime_log, runtime);
+   configuration_set_bool(settings, settings->bools.content_runtime_log, true);
+   configuration_set_bool(settings, settings->bools.content_runtime_log_aggregate, false);
+   configuration_set_bool(settings, settings->bools.savestate_auto_index, true);
+   settings->uints.savestate_max_keep = 3;
+   CHECK(review_start_content(game, sizeof(game)), "suspend: content did not load");
+   for (i = 0; i < 3; i++)
+      CHECK(state_save_marked(0x10 + i), "suspend: initial save failed");
+   CHECK(settings->ints.state_slot == 2, "suspend: initial ring did not reach slot 2");
+   CHECK(task_push_load_contentless_core_from_menu(core_path) && settle(),
+         "suspend: the clean exit did not complete");
+   before = review_log(game);
+   CHECK(before && before->state_slot == 2 && before->play_count > 0,
+         "suspend: no clean-exit slot 2 log was established");
+   if (!before)
+      return;
+   CHECK(task_push_load_content_with_new_core_from_menu(core_path, game,
+            &info, CORE_TYPE_PLAIN, NULL, NULL) && settle(), "suspend: reload failed");
+   CHECK(settings->ints.state_slot == 2, "suspend: reload did not restore slot 2");
+   CHECK(state_save_marked(0x23) && state_save_marked(0x24), "suspend: wrap saves failed");
+   CHECK(settings->ints.state_slot == 0 && runloop_savestate_exists(0)
+         && runloop_savestate_exists(2) && runloop_savestate_exists(3)
+         && !runloop_savestate_exists(1), "suspend: expected ring {0,2,3} not reached");
+   if (aggregate)
+   {
+      configuration_set_bool(settings, settings->bools.content_runtime_log, false);
+      configuration_set_bool(settings, settings->bools.content_runtime_log_aggregate, true);
+   }
+   /* Cached content owns the log even if the next content path changed. */
+   snprintf(other, sizeof(other), "%s/other.bin", harness_dir);
+   file = fopen(other, "wb");
+   CHECK(file != NULL, "suspend: could not create the other content");
+   if (file) { fputs("other", file); fclose(file); }
+   path_set(RARCH_PATH_CONTENT, other);
+   elapsed = runloop_st->core_runtime_usec;
+   retroarch_save_for_suspend();
+   retroarch_save_for_suspend();
+   if (aggregate)
+   {
+      /* The slot goes where the exit writes it: the aggregate log,
+       * which the next start reads; the disabled per-core log stays
+       * as the last per-core exit left it. */
+      after = review_log_mode(game, false);
+      CHECK(after && path_is_valid(after->path) && after->state_slot == 0
+            && after->play_count == 0,
+            "suspend: aggregate log missing slot 0, or counted the session");
+      free(after);
+      CHECK(runloop_runtime_log_state_slot(settings, game, core_path,
+               runloop_st->name.savestate) == 0,
+            "suspend: the start would not read slot 0 from the aggregate log");
+      after = review_log(game);
+      CHECK(after && after->state_slot == 2
+            && after->play_count == before->play_count,
+            "suspend: the disabled per-core log was written");
+   }
+   else
+   {
+      after = review_log(game);
+      CHECK(after && after->state_slot == 0, "suspend: existing stale slot 2 won over completed slot 0");
+      CHECK(after && after->play_count == before->play_count
+            && !memcmp(&after->runtime, &before->runtime, sizeof(after->runtime))
+            && !memcmp(&after->last_played, &before->last_played, sizeof(after->last_played)),
+            "suspend: slot persistence counted the running session");
+   }
+   CHECK(runloop_st->core_runtime_usec == elapsed
+         && !strcmp(runloop_st->runtime_content_path, game),
+         "suspend: the active session accounting or owner was reset");
+   free(after);
+   after = review_log(other);
+   CHECK(after && !path_is_valid(after->path), "suspend: the next content received the old content's log");
+   free(after);
+   path_set(RARCH_PATH_CONTENT, game);
+   /* A deliberate older selection remains meaningful with auto-index on. */
+   configuration_set_int(settings, settings->ints.state_slot, 2);
+   retroarch_save_for_suspend();
+   after = review_log_mode(game, !aggregate);
+   CHECK(after && after->state_slot == 2
+         && after->play_count == (aggregate ? 0 : before->play_count),
+         "suspend: a deliberate older selection was lost");
+   free(after);
+   free(before);
+}
+
+static void lane_playlist_preselection(void)
+{
+   char game[600], lpl[600], state[PATH_MAX_LENGTH], foreign[600];
+   char game_states[PATH_MAX_LENGTH], empty[600], sorted_dir[PATH_MAX_LENGTH];
+   playlist_config_t cfg;
+   struct playlist_entry entry;
+   runtime_log_t *log;
+   settings_t *settings = config_get_ptr();
+   struct menu_state *menu_st = menu_state_get_ptr();
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   FILE *file;
+   CHECK(review_start_content(game, sizeof(game)), "playlist: content did not load");
+   strlcpy(game_states, runloop_st->name.savestate, sizeof(game_states));
+   configuration_set_bool(settings, settings->bools.savestate_auto_index, false);
+   runloop_get_savestate_path(state, sizeof(state), 4);
+   CHECK(save_marked_slot(4, 0x44, state), "playlist: slot 4 was not saved");
+   log = review_log(game);
+   CHECK(log != NULL, "playlist: no runtime log");
+   if (!log)
+      return;
+   memset(&cfg, 0, sizeof(cfg));
+   snprintf(lpl, sizeof(lpl), "%s/playlists/review.lpl", harness_dir);
+   playlist_config_set_path(&cfg, lpl);
+   cfg.capacity = 16;
+   CHECK(playlist_init_cached(&cfg), "playlist: cache failed");
+   memset(&entry, 0, sizeof(entry));
+   entry.core_path = core_path;
+   entry.core_name = (char*)"content_load_harness";
+   /* An entry with no state anywhere; a push goes in at the top, so
+    * it ends up second. */
+   snprintf(empty, sizeof(empty), "%s/empty.bin", harness_dir);
+   entry.path = empty;
+   CHECK(playlist_push(playlist_get_cached(), &entry), "playlist: empty entry was not added");
+   entry.path = game;
+   CHECK(playlist_push(playlist_get_cached(), &entry), "playlist: entry was not added");
+   open_menu();
+   menu_st->flags |= MENU_ST_FLAG_PENDING_CLOSE_CONTENT;
+   pump(1);
+   CHECK(settle(), "playlist: close did not complete");
+   pump(3);
+   CHECK(!(runloop_st->flags & RUNLOOP_FLAG_CORE_RUNNING), "playlist: content is still running");
+   snprintf(foreign, sizeof(foreign), "%s/foreign.bin", harness_dir);
+   path_set(RARCH_PATH_NAMES, foreign);
+   runloop_get_savestate_path(state, sizeof(state), 9);
+   file = fopen(state, "wb");
+   CHECK(file != NULL, "playlist: unrelated state fixture failed");
+   if (file) { fputc(0x99, file); fclose(file); }
+   log->state_slot = 9;
+   runtime_log_save(log);
+   configuration_set_int(settings, settings->ints.state_slot, 7);
+   configuration_set_bool(settings, settings->bools.savestate_auto_index, true);
+   menu_st->driver_data->rpl_entry_selection_ptr = 0;
+   /* The entry's core is probed, not loaded: a load is what quits a
+    * static build, and on this one it drops a staged subsystem */
+   runloop_st->subsystem_current_count = 1;
+   CHECK(accept_open_screen(DISPLAYLIST_STATE_SLOT_RUN, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR,
+            MENU_ENUM_LABEL_STATE_SLOT_RUN, "Load State") == 1001,
+         "playlist: Load State list was not built");
+   CHECK(runloop_st->subsystem_current_count == 1,
+         "playlist: the Load State list loaded the entry's core");
+   runloop_st->subsystem_current_count = 0;
+   CHECK(menu_st->selection_ptr == 5 && settings->ints.state_slot == 7,
+         "playlist: missing or other-game slot 9 was preselected, or global slot changed");
+   /* Resolving the entry's states loads no content path and names
+    * only the states, which the dropdown thumbnails read. */
+   CHECK(string_is_equal(path_get(RARCH_PATH_CONTENT), foreign),
+         "playlist: the Load State list changed the content path");
+   CHECK(string_is_equal(runloop_st->name.savestate, game_states),
+         "playlist: state name \"%s\" is not the entry's \"%s\"",
+         runloop_st->name.savestate, game_states);
+   /* An entry with nothing on disk preselects Auto, and resolving
+    * its per-content-directory folder creates nothing. */
+   configuration_set_bool(settings, settings->bools.sort_savestates_by_content_enable, true);
+   menu_st->driver_data->rpl_entry_selection_ptr = 1;
+   accept_open_screen(DISPLAYLIST_STATE_SLOT_RUN, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR,
+         MENU_ENUM_LABEL_STATE_SLOT_RUN, "Load State");
+   CHECK(menu_st->selection_ptr == 0,
+         "playlist: an entry without states did not preselect Auto (%u)",
+         (unsigned)menu_st->selection_ptr);
+   /* states in <savestate dir>/<content's folder name>/ */
+   fill_pathname_join(sorted_dir, harness_dir, path_basename(harness_dir),
+         sizeof(sorted_dir));
+   CHECK(!path_is_directory(sorted_dir),
+         "playlist: the Load State list created \"%s\"", sorted_dir);
+   CHECK(string_starts_with(runloop_st->name.savestate, sorted_dir),
+         "playlist: state name \"%s\" is not in the per-content folder",
+         runloop_st->name.savestate);
+   configuration_set_bool(settings, settings->bools.sort_savestates_by_content_enable, false);
+   menu_st->driver_data->rpl_entry_selection_ptr = 0;
+   log->state_slot = 4;
+   runtime_log_save(log);
+   accept_open_screen(DISPLAYLIST_STATE_SLOT_RUN, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR,
+         MENU_ENUM_LABEL_STATE_SLOT_RUN, "Load State");
+   CHECK(menu_st->selection_ptr == 5, "playlist: valid remembered slot 4 was not selected");
+   log->state_slot = 9;
+   runtime_log_save(log);
+   configuration_set_bool(settings, settings->bools.savestate_auto_index, false);
+   accept_open_screen(DISPLAYLIST_STATE_SLOT_RUN, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR,
+         MENU_ENUM_LABEL_STATE_SLOT_RUN, "Load State");
+   CHECK(menu_st->selection_ptr == 10, "playlist: manual slot selection changed");
+   log->state_slot = 4;
+   runtime_log_save(log);
+   configuration_set_bool(settings, settings->bools.savestate_auto_index, true);
+   accept_open_screen(DISPLAYLIST_STATE_SLOT_RUN, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR,
+         MENU_ENUM_LABEL_STATE_SLOT_RUN, "Load State");
+   CHECK(menu_st->selection_ptr == 5 && accept_press_ok("4") && settle(),
+         "playlist: the preselected slot did not start its content");
+   CHECK(core_export("harness_core_state_loaded") == 0x44,
+         "playlist: the core did not consume the selected entry's state");
+   free(log);
+}
+
+static void (*review_unload_game)(void);
+static unsigned review_unloads;
+static bool review_unloaded_pending;
+
+static void review_observe_unload(void)
+{
+   review_unloads++;
+   review_unloaded_pending = state_task_in_flight();
+   review_unload_game();
+}
+
+static void lane_blocking_state_close(bool main_deinit)
+{
+   char game[600], state[PATH_MAX_LENGTH];
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   CHECK(review_start_content(game, sizeof(game)), "blocking close: content did not load");
+   CHECK(state_save_marked(0x11), "blocking close: initial save failed");
+   runloop_get_current_savestate_path(state, sizeof(state));
+   core_mark_state(0x22);
+   CHECK(content_save_state(state, true), "blocking close: overwrite refused");
+   CHECK(content_load_state_in_progress(NULL) && !content_save_state_in_progress(NULL),
+         "blocking close: backup-before-write state not reached");
+   fprintf(stderr, "[observe] overwrite backup pending before real teardown\n");
+   review_unload_game = runloop_st->current_core.retro_unload_game;
+   runloop_st->current_core.retro_unload_game = review_observe_unload;
+   if (main_deinit)
+      CHECK(retroarch_ctl(RARCH_CTL_MAIN_DEINIT, NULL), "blocking close: main deinit failed");
+   else
+      CHECK(command_event(CMD_EVENT_CORE_DEINIT, NULL), "blocking close: core deinit failed");
+   CHECK(review_unloads == 1 && !review_unloaded_pending && !state_task_in_flight(),
+         "blocking close: real retroarch.c teardown unloaded the core before its replacement completed");
+   fprintf(stderr, "[observe] unloads=%u, pending at unload=%u, pending after teardown=%u\n",
+         review_unloads, (unsigned)review_unloaded_pending, (unsigned)state_task_in_flight());
+   /* Cleanup after the observation cannot turn a premature unload into a pass. */
+   content_wait_for_load_state_task();
+   content_wait_for_save_state_task();
+   /* Core-only deinit normally precedes another core init. This process
+    * exits instead, so main_exit must not unload the same core again. */
+   if (!main_deinit)
+      runloop_is_inited_clear();
+}
+#endif
+
 int main(int argc, char *argv[])
 {
    char cfg_path[512];
@@ -3808,7 +4508,8 @@ int main(int argc, char *argv[])
    snprintf(cfg_path, sizeof(cfg_path), "%s/harness.cfg", dir);
    if ((cfg = fopen(cfg_path, "wb")))
    {
-      fprintf(cfg, "video_driver = \"null\"\n");
+      fprintf(cfg, "video_driver = \"%s\"\n",
+            getenv("HARNESS_REVIEW_VIDEO") ? getenv("HARNESS_REVIEW_VIDEO") : "null");
       fprintf(cfg, "audio_driver = \"null\"\n");
       fprintf(cfg, "input_driver = \"null\"\n");
       fprintf(cfg, "input_joypad_driver = \"null\"\n");
@@ -3817,9 +4518,17 @@ int main(int argc, char *argv[])
       fprintf(cfg, "video_vsync = \"false\"\n");
       fprintf(cfg, "menu_pause_libretro = \"true\"\n");
       fprintf(cfg, "config_save_on_exit = \"false\"\n");
+      if (getenv("HARNESS_STATE_REVIEW"))
+      {
+         fprintf(cfg, "pause_nonactive = \"false\"\n");
+         fprintf(cfg, "core_options_path = \"%s/core-options.cfg\"\n", dir);
+         fprintf(cfg, "rgui_config_directory = \"%s/config\"\n", dir);
+         fprintf(cfg, "savefile_directory = \"%s\"\n", dir);
+      }
       fprintf(cfg, "savestate_auto_save = \"false\"\n");
       fprintf(cfg, "menu_show_load_content_animation = \"false\"\n");
-      fprintf(cfg, "threaded_data_runloop_enable = \"false\"\n");
+      fprintf(cfg, "threaded_data_runloop_enable = \"%s\"\n",
+            getenv("HARNESS_REVIEW_THREADED") ? "true" : "false");
       /* The null MIDI driver's one output: the MIDI lane's device */
       fprintf(cfg, "midi_driver = \"null\"\n");
       fprintf(cfg, "midi_output = \"Null\"\n");
@@ -3872,7 +4581,12 @@ int main(int argc, char *argv[])
 #endif
       {
          int dirlen = slash ? (int)(slash - argv[0]) : 1;
-         snprintf(core_path, sizeof(core_path), "%.*s/harness_core.so",
+         snprintf(core_path, sizeof(core_path),
+#ifdef _WIN32
+               "%.*s/harness_core.dll",
+#else
+               "%.*s/harness_core.so",
+#endif
                dirlen, slash ? argv[0] : ".");
       }
    }
@@ -3896,6 +4610,28 @@ int main(int argc, char *argv[])
    CHECK(runloop_state_get_ptr()->current_core_type != CORE_TYPE_DUMMY,
          "harness core did not start (dummy core running)");
 
+#if defined(HAVE_DYNAMIC) && defined(HAVE_MENU)
+   if (getenv("HARNESS_STATE_REVIEW"))
+   {
+      const char *which = getenv("HARNESS_STATE_REVIEW");
+      retroarch_user_dirs_release();
+      review_core_info();
+      CHECK(task_queue_is_threaded() == (getenv("HARNESS_REVIEW_THREADED") != NULL),
+            "the requested task backend was not activated");
+      if (!strcmp(which, "suspend") || !strcmp(which, "suspend-aggregate"))
+         lane_suspend_slot(!strcmp(which, "suspend-aggregate"));
+      else if (!strcmp(which, "playlist"))
+         lane_playlist_preselection();
+      else if (!strcmp(which, "close-core") || !strcmp(which, "close-main"))
+         lane_blocking_state_close(!strcmp(which, "close-main"));
+      else
+         CHECK(false, "unknown state review case %s", which);
+      main_exit(NULL);
+      if (!failures)
+         fprintf(stderr, "[pass] actual frontend state review: %s\n", which);
+      return failures ? 1 : 0;
+   }
+#endif
    lane_user_dirs_held(dir);
    lane_midi_boot();
    lane_staged();
@@ -3926,9 +4662,13 @@ int main(int argc, char *argv[])
    lane_hw_request();
    lane_queue_survives();
    lane_close_content();
+   lane_close_unlabelled_stack();
    lane_dummy_selected_core();
    lane_focus_follows_frames();
    lane_close_waits_for_save();
+#if defined(HAVE_DYNAMIC) && defined(HAVE_MENU)
+   lane_close_waits_main_menu();
+#endif
 #ifdef HAVE_NETWORKING
    lane_host_setup_deferred();
 #endif

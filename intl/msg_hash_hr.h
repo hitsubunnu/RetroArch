@@ -30,6 +30,7 @@ static const struct
    char s_14ec7b7e[8];
    char s_005cc6dc[12];
    char s_00614813[6];
+   char s_4f4b0d00[8];
    char s_5b51050b[5];
    char s_565cbabb[12];
    char s_7d00b7ed[8];
@@ -247,6 +248,8 @@ static const struct
    char s_aa9bc75d[11];
    char s_29f97e35[7];
    char s_569b0627[6];
+   char s_d65a7d95[6];
+   char s_d6611158[7];
    char s_57665cff[6];
    char s_50eb4c56[7];
    char s_c2280f28[6];
@@ -255,10 +258,13 @@ static const struct
    char s_78585119[8];
    char s_2c868ae4[13];
    char s_9c535394[11];
+   char s_34a16f69[15];
+   char s_7706edf0[16];
    char s_c017f975[11];
    char s_730df420[15];
    char s_bcddf275[12];
    char s_214b7699[12];
+   char s_334daaaa[7];
    char s_0f5266ce[15];
    char s_30140cb5[16];
    char s_65e6ea7c[7];
@@ -321,6 +327,7 @@ static const struct
    "Potvrdi",
    "Informacije",
    "Izlaz",
+   "Ure\304\221aj",
    "Opis",
    "Postignu\304\207a",
    "Lozinka",
@@ -538,6 +545,8 @@ static const struct
    "Automatski",
    "Visoka",
    "Niska",
+   "Oboje",
+   "Ni\305\241ta",
    "Izlaz",
    "Visoka",
    "Niska",
@@ -546,10 +555,13 @@ static const struct
    "Pametno",
    "Horizontalno",
    "Vertikalno",
+   "Visina prozora",
+   "\305\240irina prozora",
    "Automatski",
    "Sinkronizacija",
    "Videozapisi",
    "Performanse",
+   "Sustav",
    "Visina prozora",
    "\305\240irina prozora",
    "Ni\305\241ta",
@@ -603,7 +615,7 @@ static const struct
  * compiler that pads this struct fails here instead of
  * misindexing at runtime. */
 typedef char msg_hash_hr_blob_check[
-      (sizeof(msg_hash_hr_blob) == (4277u
+      (sizeof(msg_hash_hr_blob) == (4336u
 #ifdef HAVE_CDROM
 #ifdef HAVE_LAKKA
        + 12u
@@ -663,6 +675,7 @@ static const msg_hash_id_t msg_hash_hr_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_BASIC_MENU_CONTROLS_CONFIRM,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_BASIC_MENU_CONTROLS_INFO,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_BASIC_MENU_CONTROLS_QUIT,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_CAMERA_DEVICE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_CHEAT_DESC,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_CHEEVOS_ENABLE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_CLOUD_SYNC_PASSWORD,
@@ -880,6 +893,8 @@ static const msg_hash_id_t msg_hash_hr_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_FRAME_DELAY_AUTOMATIC,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_EDIT_SMOOTHING_HIGH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_EDIT_SMOOTHING_LOW,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_TOUCH_HANDS_BOTH,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_OPENXR_TOUCH_HANDS_NONE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_OUTPUT_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_RECORD_CONFIG_TYPE_RECORDING_HIGH_QUALITY,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_RECORD_CONFIG_TYPE_RECORDING_LOW_QUALITY,
@@ -888,10 +903,13 @@ static const msg_hash_id_t msg_hash_hr_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCALE_INTEGER_SCALING_SMART,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_HORIZONTAL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_VERTICAL,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_WINDOW_HEIGHT,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_WINDOW_WIDTH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SWAP_INTERVAL_AUTO,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SYNCHRONIZATION_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_TAB,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_TEMPORAL_UPSCALER_QUALITY_PERFORMANCE,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_VULKAN_DRIVER_PATH_SYSTEM,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_HEIGHT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_WIDTH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_XMB_CURRENT_MENU_ICON_NONE,

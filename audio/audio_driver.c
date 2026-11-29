@@ -32,6 +32,49 @@
 #endif
 
 #include "audio_driver.h"
+#ifdef HAVE_PYROWAVE
+#include "audio_pyrowave.h"
+#include "../record/record_pyrowave_receiver.h"
+/* Audio-owner borrows only; detach precedes binding destruction. */
+static record_pyrowave_audio_clock_t *audio_driver_pyrowave_output;
+static record_pyrowave_audio_clock_t *audio_driver_pyrowave_pending;
+static bool audio_driver_pyrowave_lend;
+
+static void audio_driver_pyrowave_written(audio_driver_state_t *audio_st,
+      ssize_t written, size_t frame_bytes)
+{
+   audio_presentation_position_t device;
+   record_pyrowave_audio_clock_t *clock = audio_driver_pyrowave_output;
+   const audio_driver_t *audio = audio_st->current_audio;
+   if (!clock) return;
+   if (written < 0 || !frame_bytes || (size_t)written % frame_bytes)
+   { record_pyrowave_audio_clock_fail(clock); return; }
+   if (!written) return;
+   if (!audio->presentation_position
+         || !audio->presentation_position(audio_st->context_audio_data, &device)
+         || device.written < (uint64_t)written / frame_bytes
+         || (uint64_t)written / frame_bytes > 0xffffffffU
+         || !record_pyrowave_audio_clock_accepted(clock,
+            device.written - (uint64_t)written / frame_bytes, (uint32_t)((size_t)written / frame_bytes)))
+      record_pyrowave_audio_clock_fail(clock);
+}
+#endif
+
+/* Set before device construction and kept stable until device teardown. */
+static bool audio_driver_presentation_request;
+static bool audio_driver_presentation_changed;
+
+void audio_driver_request_presentation(bool enabled)
+{
+   if (audio_driver_presentation_request != enabled)
+      audio_driver_presentation_changed = true;
+   audio_driver_presentation_request = enabled;
+}
+
+bool audio_driver_presentation_requested(void)
+{
+   return audio_driver_presentation_request;
+}
 
 #ifdef HAVE_DSP_FILTER
 static void audio_driver_dsp_reap(audio_driver_state_t *audio_st);
@@ -122,7 +165,7 @@ static float audio_driver_input_rate(const audio_driver_state_t *audio_st);
 #include "../list_special.h"
 #include "../file_path_special.h"
 #include "../record/record_driver.h"
-#if defined(HAVE_RECORD_MEDIACODEC) || defined(RECORD_AUDIO_TAP_TEST)
+#if defined(HAVE_RECORD_MEDIACODEC) || defined(HAVE_PYROWAVE) || defined(RECORD_AUDIO_TAP_TEST)
 #include "../record/record_audio_tap.h"
 #endif
 #include "../tasks/task_content.h"
@@ -886,6 +929,8 @@ static void audio_driver_extra_resample(audio_driver_state_t *audio_st,
    size_t f, out_frames = 0;
    if (!audio_st->extra.pending)
       return;
+   audio_st->extra.read_f = audio_st->extra.out_f;
+   audio_st->extra.read_i = audio_st->extra.out_i;
    if (input_frames > audio_st->extra.in_frames)
       input_frames = audio_st->extra.in_frames;
    /* Keep the extra histories fresh while the front pair bypasses SRC.
@@ -921,14 +966,14 @@ static void audio_driver_extra_resample(audio_driver_state_t *audio_st,
          if (audio_st->extra.is_float)
             convert_float_to_s16(audio_st->extra.out_i, audio_st->extra.in_f, samples);
          else
-            memcpy(audio_st->extra.out_i, audio_st->extra.in_i, samples * sizeof(int16_t));
+            audio_st->extra.read_i = audio_st->extra.in_i;
       }
       else
       {
          if (!audio_st->extra.is_float)
             convert_s16_to_float(audio_st->extra.out_f, audio_st->extra.in_i, samples, 1.0f);
          else
-            memcpy(audio_st->extra.out_f, audio_st->extra.in_f, samples * sizeof(float));
+            audio_st->extra.read_f = audio_st->extra.in_f;
       }
       audio_st->extra.out_frames = n;
       audio_st->extra.pending    = false;
@@ -1192,6 +1237,8 @@ static bool audio_driver_set_aside(audio_driver_state_t *audio_st,
 
    audio_driver_kept.requested = false;
    if (     !keep
+         || audio_driver_presentation_request
+         || audio_driver_presentation_changed
          || (env && env[0] == '0')
          || !audio->stop
          || !audio->start
@@ -1231,7 +1278,9 @@ static void audio_driver_drop_kept_unless(const settings_t *settings,
 {
    if (!audio_driver_kept.driver)
       return;
-   if (     wrapper == audio_driver_kept.wrapper
+   if (     !audio_driver_presentation_request
+         && !audio_driver_presentation_changed
+         && wrapper == audio_driver_kept.wrapper
          && latency == audio_driver_kept.latency
          && settings->uints.audio_output_sample_rate == audio_driver_kept.rate
          && string_is_equal(settings->arrays.audio_driver, audio_driver_kept.ident)
@@ -1284,7 +1333,7 @@ static void audio_driver_core_stream_reset(audio_driver_state_t *audio_st)
    audio_st->last_out[0]              = 0.0f;
    audio_st->last_out[1]              = 0.0f;
    audio_st->fade_in_frames           = 0;
-   audio_st->fade_in_pending          = false;
+   retro_atomic_store_release_int(&audio_st->fade_in_pending, 0);
    audio_st->pause_mute_frames        = 0;
    audio_st->pause_hist_pos           = 0;
    audio_st->pause_hist_fill          = 0;
@@ -1304,7 +1353,9 @@ bool audio_driver_session_carry_ok(void)
    unsigned latency               = (core_latency > setting_latency)
          ? core_latency : setting_latency;
 
-   if (     (env && env[0] == '0')
+   if (     audio_driver_presentation_request
+         || audio_driver_presentation_changed
+         || (env && env[0] == '0')
          || !audio
          || !audio_st->context_audio_data
          || !(AUDIO_FLAGS_GET(audio_st) & AUDIO_FLAG_ACTIVE)
@@ -1390,7 +1441,7 @@ static bool audio_driver_deinit_internal(bool audio_enable)
        * The overlay has the count meanwhile. */
       size_t n = audio_driver_get_underruns();
       if (n)
-         RARCH_LOG("[Audio] Driver \"%s\": %u period%s of silence for want of audio this session.\n",
+         RARCH_DBG("[Audio] Driver \"%s\": %u period%s of silence for want of audio this session.\n",
                audio_driver_get_ident(), (unsigned)n, n == 1 ? "" : "s");
 #ifdef HAVE_THREADS
       /* And the consumer's side of it: whether the pipe ever ran
@@ -1401,7 +1452,7 @@ static bool audio_driver_deinit_internal(bool audio_enable)
       {
          size_t waits = retro_atomic_load_acquire_size(&audio_st->pipe_source_waits);
          size_t low   = retro_atomic_load_acquire_size(&audio_st->pipe_held_min1) - 1;
-         RARCH_LOG("[Audio] Pipeline: waited for the core %u time%s after priming,"
+         RARCH_DBG("[Audio] Pipeline: waited for the core %u time%s after priming,"
                " %.2f ms at the longest; the pipe held %u frames (%.1f ms) at its lowest.\n",
                (unsigned)waits, waits == 1 ? "" : "s",
                (double)retro_atomic_load_acquire_size(&audio_st->pipe_source_wait_max_us) / 1000.0,
@@ -1419,7 +1470,7 @@ static bool audio_driver_deinit_internal(bool audio_enable)
    audio_st->pipe_pending = NULL;
    audio_st->pipe_pending_bytes = 0;
    audio_driver_inline_free(audio_st);
-#if defined(HAVE_RECORD_MEDIACODEC) || defined(RECORD_AUDIO_TAP_TEST)
+#if defined(HAVE_RECORD_MEDIACODEC) || defined(HAVE_PYROWAVE) || defined(RECORD_AUDIO_TAP_TEST)
    {
       struct record_audio_tap *tap = (struct record_audio_tap*)
          AUDIO_DRIVER_PTR_GET(&audio_st->record_tap);
@@ -1542,7 +1593,7 @@ static void audio_driver_mixer_hold(void);
 static void audio_driver_mixer_release(void);
 static void audio_driver_mixer_remove_stream_held(unsigned i);
 
-static void audio_driver_mixer_deinit(void)
+void audio_driver_mixer_shutdown(void)
 {
    unsigned i;
 
@@ -1552,7 +1603,11 @@ static void audio_driver_mixer_deinit(void)
    for (i = 0; i < AUDIO_MIXER_MAX_SYSTEM_STREAMS; i++)
       audio_driver_mixer_remove_stream_held(i);
    audio_driver_mixer_release();
+}
 
+static void audio_driver_mixer_deinit(void)
+{
+   audio_driver_mixer_shutdown();
    audio_mixer_done();
 }
 #endif
@@ -2238,6 +2293,35 @@ static void audio_driver_sink_update(audio_driver_state_t *audio_st,
    audio_driver_sink_apply(audio_st, now_usec, rate);
 }
 
+/* audio_driver_sink_update() from the write paths, without a clock
+ * read while the open window has time left: that is told from a mark,
+ * and the clock is read for the update that closes the window. With
+ * the estimate off there is no window and no reading. */
+static void audio_driver_sink_poll(audio_driver_state_t *audio_st)
+{
+   int64_t now_usec;
+
+   if (!(retro_atomic_load_acquire_int(&audio_st->runloop_snapshot)
+         & AUDIO_SNAP_SINK_EST))
+   {
+      audio_driver_sink_update(audio_st, 0);
+      return;
+   }
+   if (audio_st->sink_started)
+   {
+      /* 0 for a span that is not: the mark's rate is not known yet,
+       * and the clock decides */
+      int64_t since = CPU_FEATURES_MARK_TO_USEC(
+            CPU_FEATURES_MARK() - audio_st->sink_poll_mark);
+      if (since > 0 && since < audio_st->sink_poll_span)
+         return;
+   }
+   now_usec = cpu_features_get_time_usec();
+   audio_driver_sink_update(audio_st, now_usec);
+   audio_st->sink_poll_mark = CPU_FEATURES_MARK_WITH(now_usec);
+   audio_st->sink_poll_span = audio_st->sink_window_at - now_usec;
+}
+
 /* Parts per million by which the driver's own approximation of the
  * device's consumption differs from the clock it actually reads, over
  * the last window. Zero where a driver has only the one number. */
@@ -2328,8 +2412,9 @@ void audio_driver_update_drc_threshold(audio_driver_state_t *audio_st)
  * flush of a fast-forward seeds the averages at the configured fast-forward
  * ratio and returns its multiplier, and the measured speed takes over from
  * there; audio_driver_ff_mult_reset() arms that seed again once
- * fast-forward is released, so the idle time between two fast-forwards
- * is never read as one enormous flush interval.
+ * fast-forward is released and at every pause, resume or jump fade, and
+ * an interval past the average's window seeds it too, so idle time is
+ * never read as one enormous flush interval.
  *
  * With the threaded pipeline the flush runs on the audio thread, whose
  * cadence is set by the device draining, not by the core: a flush
@@ -2469,6 +2554,55 @@ static INLINE size_t audio_driver_input_bound(double ratio, size_t output_frames
 #define AUDIO_OUTPUT_BOUND_CHECK(produced, bound) do {} while (0)
 #endif
 
+/* The fast-forward measurement (last_flush_time and the two averages)
+ * belongs to the one thread that takes it: the submitter on the inline
+ * pipeline, the main thread's frame end on the threaded one and for a
+ * callback core. That thread resets it outright; any other - the main
+ * thread's frame end, pause and stop inline, a callback core's audio
+ * thread, a producer submitting from a core's thread of its own - asks,
+ * and the measuring thread carries the reset out before it next
+ * measures. The ask is one flag, stored only when not already up, so an
+ * idle frame costs one load. */
+static INLINE void audio_driver_ff_mult_reset(audio_driver_state_t *audio_st)
+{
+   audio_st->last_flush_time = 0;
+}
+
+static INLINE void audio_driver_ff_mult_invalidate(audio_driver_state_t *audio_st)
+{
+#ifdef HAVE_THREADS
+   /* What the producer counted towards the next measurement goes too,
+    * taken by what is there: it may be adding beside this. */
+   size_t counted = retro_atomic_load_acquire_size(&audio_st->pipe_ff_frames);
+   if (counted)
+      retro_atomic_fetch_sub_size(&audio_st->pipe_ff_frames, counted);
+#endif
+   if (!retro_atomic_load_relaxed_int(&audio_st->ff_reset_req))
+      retro_atomic_store_release_int(&audio_st->ff_reset_req, 1);
+}
+
+/* A flush outside fast-forward. Inline it runs on the thread that
+ * measures, which resets outright - and the inline transport, whose
+ * render flushes with fast-forward off, puts its source stamp back over
+ * that reset afterwards. A callback core flushes on the audio thread,
+ * which only asks. */
+static INLINE void audio_driver_flush_ff_release(audio_driver_state_t *audio_st)
+{
+   if (audio_st->callback.callback)
+      audio_driver_ff_mult_invalidate(audio_st);
+   else
+      audio_driver_ff_mult_reset(audio_st);
+}
+
+/* fetch-and with zero takes the flag: exchange is not on every backend
+ * of retro_atomic.h (see audio_driver_take_reinit_request()). */
+static INLINE void audio_driver_ff_mult_sync(audio_driver_state_t *audio_st)
+{
+   if (     retro_atomic_load_acquire_int(&audio_st->ff_reset_req)
+         && retro_atomic_fetch_and_int(&audio_st->ff_reset_req, 0))
+      audio_driver_ff_mult_reset(audio_st);
+}
+
 static double audio_driver_fastforward_ratio_mult(
       audio_driver_state_t *audio_st, size_t input_frames)
 {
@@ -2478,7 +2612,13 @@ static double audio_driver_fastforward_ratio_mult(
    const double expected_flush_delta =
          (input_frames / audio_st->input * 1000000);
 
-   if (audio_st->last_flush_time > 0)
+   audio_driver_ff_mult_sync(audio_st);
+
+   /* An interval past the average's whole window at 1x is a stall,
+    * not a speed: seed again, as after a pause. */
+   if (     audio_st->last_flush_time > 0
+         && flush_time - audio_st->last_flush_time
+            <= audio_st->avg_expected_delta * AUDIO_FF_EXP_AVG_SAMPLES)
    {
       const retro_time_t n      = AUDIO_FF_EXP_AVG_SAMPLES;
       audio_st->avg_flush_delta = audio_st->avg_flush_delta * (n - 1) / n +
@@ -2517,17 +2657,12 @@ static double audio_driver_fastforward_ratio_mult(
 static double audio_driver_inline_ff_mult(audio_driver_state_t *audio_st,
       size_t input_frames)
 {
-   bool seed   = !audio_st->last_flush_time;
-   double mult = audio_driver_fastforward_ratio_mult(audio_st, input_frames);
+   bool seed;
+   double mult;
+   audio_driver_ff_mult_sync(audio_st);
+   seed = !audio_st->last_flush_time;
+   mult = audio_driver_fastforward_ratio_mult(audio_st, input_frames);
    return seed ? 1.0 : mult;
-}
-
-static INLINE void audio_driver_ff_mult_reset(audio_driver_state_t *audio_st)
-{
-   audio_st->last_flush_time = 0;
-#ifdef HAVE_THREADS
-   audio_st->pipe_ff_frames = 0;
-#endif
 }
 
 #ifdef HAVE_THREADS
@@ -2560,13 +2695,16 @@ static void audio_driver_ff_frame_end(audio_driver_state_t *audio_st)
 #ifdef HAVE_THREADS
    if (audio_st->pipe_threaded)
    {
-      size_t frames = audio_st->pipe_ff_frames;
+      /* Taken by what was there, not stored to zero: the submitter
+       * may add beside this, from a thread of its own. */
+      size_t frames = retro_atomic_load_acquire_size(&audio_st->pipe_ff_frames);
       if (audio_st->pipe_transport_follow)
          audio_st->pipe_transport_follow |= AUDIO_TRANSPORT_UPDATE;
       if (frames)
       {
-         double mult = audio_driver_fastforward_ratio_mult(audio_st, frames);
-         audio_st->pipe_ff_frames = 0;
+         double mult;
+         retro_atomic_fetch_sub_size(&audio_st->pipe_ff_frames, frames);
+         mult = audio_driver_fastforward_ratio_mult(audio_st, frames);
          if (audio_driver_pipe_ff_waits(audio_st))
             mult = MIN(AUDIO_MAX_RATIO, MAX(AUDIO_MIN_RATIO,
                      mult / audio_driver_pipe_ff_trim(audio_st)));
@@ -2576,14 +2714,15 @@ static void audio_driver_ff_frame_end(audio_driver_state_t *audio_st)
       }
    }
 #endif
-   /* Keep intervals across batched audio, but exclude released/paused gaps. */
-   if (audio_st->last_flush_time)
+   /* Keep intervals across batched audio, but exclude released/paused
+    * gaps. Inline the submitter measures, perhaps on a thread of its
+    * own, so this only asks. */
    {
       int snap = retro_atomic_load_acquire_int(&audio_st->runloop_snapshot);
       if (!(snap & AUDIO_SNAP_FASTMOTION) || (snap & AUDIO_SNAP_PAUSED)
             || ((snap & AUDIO_SNAP_MENU_ALIVE) && (snap & AUDIO_SNAP_MENU_PAUSES)
                && (snap & AUDIO_SNAP_ALLOW_PAUSE)))
-         audio_driver_ff_mult_reset(audio_st);
+         audio_driver_ff_mult_invalidate(audio_st);
    }
 }
 
@@ -2603,9 +2742,9 @@ static void audio_driver_ff_frame_end(audio_driver_state_t *audio_st)
  * Runs only when the snapshot carries the fastmotion bit, which
  * publish withholds for callback cores unless the person opted in
  * (audio_fastforward_callback), so the off state costs one load. The
- * reset stores race the audio thread's own idle reset at fast-forward
- * boundaries; both only ever store zeros and unity there, so the
- * worst case is one stale EMA sample that the next frame corrects. */
+ * measurement is this thread's: the audio thread's idle reset at a
+ * fast-forward boundary only asks for it (audio_driver_ff_mult_invalidate()),
+ * and the next measurement here carries it out. */
 static void audio_driver_ff_callback_frame_end(audio_driver_state_t *audio_st)
 {
    int snap = retro_atomic_load_acquire_int(&audio_st->runloop_snapshot);
@@ -2625,10 +2764,16 @@ static void audio_driver_ff_callback_frame_end(audio_driver_state_t *audio_st)
             (int)(audio_driver_fastforward_ratio_mult(audio_st, frames)
                * 65536.0));
    }
-   else if (audio_st->last_flush_time)
+   else
    {
-      audio_driver_ff_mult_reset(audio_st);
-      retro_atomic_store_release_int(&audio_st->pipe_ff_mult_q16, 65536);
+      /* This thread measures: it resets, taking the audio thread's ask
+       * with it, and publishes unity once on the way out. */
+      if (audio_st->last_flush_time)
+      {
+         audio_driver_ff_mult_sync(audio_st);
+         audio_driver_ff_mult_reset(audio_st);
+         retro_atomic_store_release_int(&audio_st->pipe_ff_mult_q16, 65536);
+      }
    }
 }
 
@@ -2900,7 +3045,7 @@ static void audio_driver_extra_merge_layout_f32(audio_driver_state_t *audio_st,
    }
    for (f = 0; f < frames; f++)
    {
-      const float *e = audio_st->extra.out_f + (first + f) * ch;
+      const float *e = audio_st->extra.read_f + (first + f) * ch;
       float *d = dev + f * och;
       for (k = 0; k < n; k++)
       {
@@ -2956,7 +3101,7 @@ static void audio_driver_extra_merge_s16(audio_driver_state_t *audio_st,
    }
    for (f = 0; f < frames; f++)
    {
-      const int16_t *e = audio_st->extra.out_i + (first + f) * ch;
+      const int16_t *e = audio_st->extra.read_i + (first + f) * ch;
       int16_t *d = dev + f * och;
       for (k = 0; k < n; k++)
       {
@@ -3036,6 +3181,11 @@ static size_t audio_driver_stage_spans(audio_driver_state_t *audio_st,
    size_t done = 0;
    if (!audio->write_begin || !audio->write_end || !frames || !fb)
       return 0;
+#ifdef HAVE_PYROWAVE
+   /* A partial commit returns the lent suffix to its owner. Keep clocked
+    * output in owned staging unless complete commits are guaranteed. */
+   if (audio_driver_pyrowave_output && !audio_driver_pyrowave_lend) return 0;
+#endif
    if (     !audio_st->pipe_threaded
          && !(AUDIO_FLAGS_GET(audio_st) & AUDIO_FLAG_NONBLOCK)
          && audio->wait_writable)
@@ -3169,8 +3319,11 @@ static ssize_t audio_driver_write_frames(audio_driver_state_t *audio_st,
       if (audio_st->extra.out_frames >= frames && audio_st->extra.channels)
       {
          if (audio_st->extra.res_int16)
-            convert_s16_to_float(audio_st->extra.out_f, audio_st->extra.out_i,
+         {
+            convert_s16_to_float(audio_st->extra.out_f, audio_st->extra.read_i,
                   frames * audio_st->extra.channels, 1.0f);
+            audio_st->extra.read_f = audio_st->extra.out_f;
+         }
          audio_driver_extra_merge_layout_f32(audio_st, audio_st->virt_buf,
                0, frames, AUDIO_LAYOUT_5POINT1, 6);
          audio_st->extra.out_frames = 0;
@@ -3213,7 +3366,10 @@ static ssize_t audio_driver_write_frames(audio_driver_state_t *audio_st,
       ssize_t w;
       /* extras resampled as float behind an int16 front: narrow */
       if (u.merge && !audio_st->extra.res_int16)
-         convert_float_to_s16(audio_st->extra.out_i, audio_st->extra.out_f, frames * audio_st->extra.channels);
+      {
+         convert_float_to_s16(audio_st->extra.out_i, audio_st->extra.read_f, frames * audio_st->extra.channels);
+         audio_st->extra.read_i = audio_st->extra.out_i;
+      }
       w = audio_driver_stage_write(audio_st, audio, audio_stage_upmix_s16,
             &u, frames, audio_st->out_channels * sizeof(int16_t),
             (uint8_t*)audio_st->upmix_i16, wait_room);
@@ -3222,7 +3378,10 @@ static ssize_t audio_driver_write_frames(audio_driver_state_t *audio_st,
       return w;
    }
    if (u.merge && audio_st->extra.res_int16)
-      convert_s16_to_float(audio_st->extra.out_f, audio_st->extra.out_i, frames * audio_st->extra.channels, 1.0f);
+   {
+      convert_s16_to_float(audio_st->extra.out_f, audio_st->extra.read_i, frames * audio_st->extra.channels, 1.0f);
+      audio_st->extra.read_f = audio_st->extra.out_f;
+   }
    {
       ssize_t w;
       if (!stereo_is_float)
@@ -3258,7 +3417,11 @@ static INLINE void audio_driver_retain_output(audio_driver_state_t *audio_st,
       const void *stereo, size_t frames, ssize_t written)
 {
    size_t bytes = frames * audio_driver_dev_frame_bytes(audio_st);
-   if (written >= 0 && (size_t)written < bytes && audio_st->pipe_threaded)
+   if (written >= 0 && (size_t)written < bytes && (audio_st->pipe_threaded
+#ifdef HAVE_PYROWAVE
+            || audio_driver_pyrowave_output
+#endif
+         ))
    {
       bool   dev_float = (AUDIO_FLAGS_GET(audio_st) & AUDIO_FLAG_USE_FLOAT) != 0;
       size_t sample = dev_float ? sizeof(float) : sizeof(int16_t);
@@ -3436,7 +3599,7 @@ static void audio_driver_pause_track(audio_driver_state_t *audio_st,
       audio_st->pause_mute_frames -= (unsigned)n;
    }
 
-#if defined(HAVE_RECORD_MEDIACODEC) || defined(RECORD_AUDIO_TAP_TEST)
+#if defined(HAVE_RECORD_MEDIACODEC) || defined(HAVE_PYROWAVE) || defined(RECORD_AUDIO_TAP_TEST)
    {
       struct record_audio_tap *tap = (struct record_audio_tap*)
          AUDIO_DRIVER_PTR_GET(&audio_st->record_tap);
@@ -3562,7 +3725,7 @@ static void audio_driver_write_identity_s16(audio_driver_state_t *audio_st,
    }
    audio_driver_sink_refused(audio_st);
    if (!audio_st->pipe_threaded)
-      audio_driver_sink_update(audio_st, cpu_features_get_time_usec());
+      audio_driver_sink_poll(audio_st);
 }
 
 /* One run of the flush's output stage: @in_now frames of the input from
@@ -3605,6 +3768,16 @@ static size_t audio_driver_flush_produce(audio_driver_state_t *audio_st,
       src_data->output_frames = 0;
    AUDIO_OUTPUT_BOUND_CHECK(src_data->output_frames,
          audio_driver_output_bound(src_data->ratio, in_now));
+#ifdef HAVE_PYROWAVE
+   if (audio_driver_pyrowave_output
+         && (in_off > 0xffffffffU || in_now > 0xffffffffU || src_data->output_frames > 0xffffffffU
+            || !record_pyrowave_audio_clock_produced(audio_driver_pyrowave_output,
+               (uint32_t)in_off, (uint32_t)in_now, (uint32_t)src_data->output_frames)))
+   {
+      record_pyrowave_audio_clock_fail(audio_driver_pyrowave_output);
+      return 0;
+   }
+#endif
    return src_data->output_frames;
 }
 
@@ -3689,6 +3862,29 @@ static INLINE void audio_driver_flush_offered(audio_driver_state_t *audio_st,
       audio_st->sink_offered  += (double)frames * audio_st->src_ratio_orig / audio_st->src_ratio_curr;
    if (w > 0)
       audio_st->sink_accepted += (uint64_t)w / fb;
+#ifdef HAVE_PYROWAVE
+   audio_driver_pyrowave_written(audio_st, w, fb);
+#endif
+}
+
+/* The s16 path's master gain, a deterministic Q16 multiply: round half
+ * away from zero on the shift, saturate (see audio_driver_flush()). @src
+ * may be @dst. */
+static void audio_driver_gain_s16(int16_t *dst, const int16_t *src,
+      unsigned total, float gain)
+{
+   int32_t  gain_q16 = (int32_t)(gain * 65536.0f + 0.5f);
+   unsigned k;
+   for (k = 0; k < total; k++)
+   {
+      int64_t p = (int64_t)src[k] * gain_q16;
+      int64_t v = (p >= 0)
+            ?  ((  p + 0x8000) >> 16)
+            : -(((-p + 0x8000) >> 16));
+      if      (v >  32767) v =  32767;
+      else if (v < -32768) v = -32768;
+      dst[k] = (int16_t)v;
+   }
 }
 
 static void audio_driver_flush(audio_driver_state_t *audio_st,
@@ -3734,7 +3930,7 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
     * fall through to the float resampler path below (which is exactly
     * where the redundant int16<->float round-trip is avoided). */
    if (audio->write_raw
-#if defined(HAVE_RECORD_MEDIACODEC) || defined(RECORD_AUDIO_TAP_TEST)
+#if defined(HAVE_RECORD_MEDIACODEC) || defined(HAVE_PYROWAVE) || defined(RECORD_AUDIO_TAP_TEST)
          && !AUDIO_DRIVER_PTR_GET(&audio_st->record_tap)
 #endif
          && !audio_st->resampler_hq
@@ -3795,7 +3991,7 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
       /* Driver-side SRC needs the same speed multiplier as software SRC.
        * In the threaded path this reads the producer's cadence estimate. */
       if (!is_fastforward && !audio_st->pipe_threaded)
-         audio_driver_ff_mult_reset(audio_st);
+         audio_driver_flush_ff_release(audio_st);
       if (is_fastforward && ff_speedup)
          rate_adjust *= audio_driver_ff_mult(audio_st, frames);
 
@@ -3843,7 +4039,7 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
       }
       audio_driver_sink_refused(audio_st);
       if (!audio_st->pipe_threaded)
-         audio_driver_sink_update(audio_st, cpu_features_get_time_usec());
+         audio_driver_sink_poll(audio_st);
       return;
    }
 
@@ -3882,8 +4078,8 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
       {
          const char *rs_ident =
                (audio_st->resampler && audio_st->resampler->short_ident)
-                     ? audio_st->resampler->short_ident : "resampler";
-         RARCH_LOG("[Audio] %s resampler active path: %s\n",
+                     ? audio_st->resampler->short_ident : "null";
+         RARCH_LOG("[Audio] Resampler \"%s\" path: \"%s\".\n",
                rs_ident,
                use_i16 ? "integer s16 (no float round-trip)" : "float");
          audio_i16_path_logged = (int)use_i16;
@@ -3897,6 +4093,12 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
          unsigned rs_frames   = (unsigned)(samples >> 1);
          double   i16_ratio;
          unsigned out_frames;
+         /* The master gain already applied on the way into the output
+          * scratch (see the unity branch). */
+         bool gained          = false;
+#ifdef HAVE_AUDIOMIXER
+         const int16_t *mix_over = NULL;
+#endif
          bool     synth_on    = midi_driver_synth_active()
                && audio_st->synth_buf && audio_st->input_data_int16;
          /* Writable view of the input for the synth sum and the DSP
@@ -3916,27 +4118,24 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
           * is added unscaled; the output stage applies the master volume gain
           * to the combined signal, matching the float path's (game+synth)*gain
           * ordering. */
-         if (synth_on)
+         /* The sum is written straight from the game audio into the
+          * writable view, one pass; a synth that rendered nothing
+          * leaves the game audio where it is, uncopied. */
+         if (synth_on && midi_driver_render_audio(audio_st->synth_buf,
+                  rs_frames, (unsigned)audio_st->input))
          {
+            const int16_t *game = (const int16_t*)rs_in;
+            size_t s;
             if (!work)
-            {
-               memcpy(audio_st->input_data_int16, data,
-                     samples * sizeof(int16_t));
                work = audio_st->input_data_int16;
-            }
-            if (midi_driver_render_audio(audio_st->synth_buf, rs_frames,
-                     (unsigned)audio_st->input))
+            for (s = 0; s < samples; s++)
             {
-               size_t s;
-               for (s = 0; s < samples; s++)
-               {
-                  int32_t v  = (int32_t)work[s]
-                            + audio_float_to_s16_sat(
-                                 audio_st->synth_buf[s]);
-                  if      (v >  32767) v =  32767;
-                  else if (v < -32768) v = -32768;
-                  work[s] = (int16_t)v;
-               }
+               int32_t v  = (int32_t)game[s]
+                         + audio_float_to_s16_sat(
+                              audio_st->synth_buf[s]);
+               if      (v >  32767) v =  32767;
+               else if (v < -32768) v = -32768;
+               work[s] = (int16_t)v;
             }
             rs_in = work;
          }
@@ -3982,7 +4181,7 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
             audio_st->src_ratio_curr = audio_st->src_ratio_orig
                   * audio_driver_sink_bias(audio_st);
          if (!is_fastforward && !audio_st->pipe_threaded)
-            audio_driver_ff_mult_reset(audio_st);
+            audio_driver_flush_ff_release(audio_st);
          i16_ratio = audio_driver_effective_ratio(audio_st, is_slowmotion,
                slowmotion_ratio,
                (is_fastforward && ff_speedup)
@@ -4025,6 +4224,19 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
             }
             if (aflags & AUDIO_FLAG_USE_FLOAT)
                res_src = rs_in;
+            else if (audio_volume_gain != 1.0f)
+            {
+               /* The gain carries the audio across: one pass, not a
+                * copy and then the gain over it. */
+               audio_driver_gain_s16(audio_st->output_samples_int16, rs_in,
+                     rs_frames * 2, audio_volume_gain);
+               gained = true;
+            }
+#ifdef HAVE_AUDIOMIXER
+            /* Summed with the voices straight into the scratch, below */
+            else if (aflags & AUDIO_FLAG_MIXER_ACTIVE)
+               mix_over = rs_in;
+#endif
             else
                memcpy(audio_st->output_samples_int16, rs_in,
                      (size_t)rs_frames * 2 * sizeof(int16_t));
@@ -4109,7 +4321,7 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
             }
             audio_driver_sink_refused(audio_st);
             if (!audio_st->pipe_threaded)
-               audio_driver_sink_update(audio_st, cpu_features_get_time_usec());
+               audio_driver_sink_poll(audio_st);
          }
          else
          {
@@ -4132,23 +4344,10 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
              * No overflow risk: the largest |p| is 32768 * gain_q16,
              * and gain_q16 tops out at 260904 (+12 dB), so |p| stays
              * under 2^33. */
-            if (audio_volume_gain != 1.0f)
-            {
-               int32_t  gain_q16 = (int32_t)(audio_volume_gain * 65536.0f + 0.5f);
-               unsigned k;
-               unsigned total    = out_frames * 2;
-               int16_t *ob       = audio_st->output_samples_int16;
-               for (k = 0; k < total; k++)
-               {
-                  int64_t p = (int64_t)ob[k] * gain_q16;
-                  int64_t v = (p >= 0)
-                        ?  ((  p + 0x8000) >> 16)
-                        : -(((-p + 0x8000) >> 16));
-                  if      (v >  32767) v =  32767;
-                  else if (v < -32768) v = -32768;
-                  ob[k] = (int16_t)v;
-               }
-            }
+            if (audio_volume_gain != 1.0f && !gained)
+               audio_driver_gain_s16(audio_st->output_samples_int16,
+                     audio_st->output_samples_int16, out_frames * 2,
+                     audio_volume_gain);
 #ifdef HAVE_AUDIOMIXER
             /* Sum the mixer voices onto the int16 game audio, in the integer
              * domain.  Voices played on the s16 path (the common case here,
@@ -4172,8 +4371,12 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
                   mixer_gain                       = audio_st->mixer_volume_gain;
                }
 
-               audio_mixer_mix_s16(ob, out_frames,
-                     GAIN_TO_Q16(mixer_gain), override);
+               if (mix_over)
+                  audio_mixer_mix_s16_over(ob, mix_over, out_frames,
+                        GAIN_TO_Q16(mixer_gain), override);
+               else
+                  audio_mixer_mix_s16(ob, out_frames,
+                        GAIN_TO_Q16(mixer_gain), override);
                if (audio_mixer_has_float_voices())
                   audio_mixer_fold_float_voices_into_s16(ob,
                         audio_st->output_samples_buf, out_frames,
@@ -4195,7 +4398,7 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
             }
             audio_driver_sink_refused(audio_st);
             if (!audio_st->pipe_threaded)
-               audio_driver_sink_update(audio_st, cpu_features_get_time_usec());
+               audio_driver_sink_poll(audio_st);
          }
          return;
       }
@@ -4231,7 +4434,11 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
     * resampler reads data_in scalar-wise or with unaligned loads, and so
     * does the bypass clamp. */
    {
-      bool synth_on   = midi_driver_synth_active() && audio_st->synth_buf;
+      /* Rendered first, so a synth that has nothing this batch costs
+       * the game audio no copy. */
+      bool synth_on   = midi_driver_synth_active() && audio_st->synth_buf
+            && midi_driver_render_audio(audio_st->synth_buf, samples >> 1,
+                  (unsigned)audio_st->input);
       bool copy_input = !is_float
             || (audio_volume_gain != 1.0f)
             || synth_on
@@ -4258,32 +4465,31 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
          src_data.data_in            = (const float*)data;
       else
       {
+         /* Mix in-process MIDI synth output (e.g. fmsynth) into the float
+          * input before resampling, so it shares the core's resampler, gain
+          * and output path; audio_st->synth_buf is allocated to the same
+          * size as input_data. A float core's sum is written in the same
+          * pass that brings its audio in: each sample as the copy, then
+          * the add, left it. */
          if (is_float)
          {
             const float *fin = (const float*)data;
-            if (audio_volume_gain == 1.0f)
+            size_t s;
+            if (synth_on)
+               for (s = 0; s < samples; s++)
+                  audio_st->input_data[s] = (float)(fin[s] * audio_volume_gain)
+                        + audio_st->synth_buf[s] * audio_volume_gain;
+            else if (audio_volume_gain == 1.0f)
                memcpy(audio_st->input_data, fin, samples * sizeof(float));
             else
-            {
-               size_t s;
                for (s = 0; s < samples; s++)
                   audio_st->input_data[s] = fin[s] * audio_volume_gain;
-            }
          }
          else
+         {
             convert_s16_to_float(audio_st->input_data,
                   (const int16_t*)data, samples, audio_volume_gain);
-
-         /* Mix in-process MIDI synth output (e.g. fmsynth) into the float
-          * input before resampling, so it shares the core's resampler, gain
-          * and output path. No-op unless a render-capable MIDI driver is
-          * active and sounding.  audio_st->synth_buf is allocated to the
-          * same size as input_data. */
-         if (synth_on)
-         {
-            size_t frames = samples >> 1;
-            if (midi_driver_render_audio(audio_st->synth_buf, frames,
-                     (unsigned)audio_st->input))
+            if (synth_on)
             {
                size_t s;
                for (s = 0; s < samples; s++)
@@ -4348,20 +4554,6 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
          double adjust            = audio_driver_compute_rate_adjust(audio_st, samples);
          audio_st->src_ratio_curr = audio_st->src_ratio_orig * adjust;
          audio_st->drc_pending    = false;
-
-#if 0
-         if (verbosity_is_enabled())
-         {
-            RARCH_LOG_OUTPUT("[Audio] Audio buffer is %u%% full\n",
-                  (unsigned)(100 - (audio_st->free_samples_buf[
-                     (audio_st->free_samples_count - 1)
-                     & (AUDIO_BUFFER_FREE_SAMPLES_COUNT - 1)] * 100) /
-                     audio_st->buffer_size));
-            RARCH_LOG_OUTPUT("[Audio] New rate: %lf, Orig rate: %lf\n",
-                  audio_st->src_ratio_curr,
-                  audio_st->src_ratio_orig);
-         }
-#endif
       }
    }
 
@@ -4369,7 +4561,7 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
       audio_st->src_ratio_curr = audio_st->src_ratio_orig
             * audio_driver_sink_bias(audio_st);
    if (!is_fastforward && !audio_st->pipe_threaded)
-      audio_driver_ff_mult_reset(audio_st);
+      audio_driver_flush_ff_release(audio_st);
    src_data.ratio           = audio_driver_effective_ratio(audio_st,
          is_slowmotion, slowmotion_ratio,
          (is_fastforward && ff_speedup)
@@ -4513,6 +4705,9 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
       const size_t fb        = audio_driver_dev_frame_bytes(audio_st);
       const bool   dev_float = (aflags & AUDIO_FLAG_USE_FLOAT) != 0;
       const bool   lendable  = audio->write_begin && audio->write_end
+#ifdef HAVE_PYROWAVE
+            && (!audio_driver_pyrowave_output || audio_driver_pyrowave_lend)
+#endif
             && audio_st->out_channels <= 2
             && !(audio_st->virtualize && audio_st->virt_buf);
       const void  *in_all    = src_data.data_in;
@@ -4678,7 +4873,7 @@ static void audio_driver_flush(audio_driver_state_t *audio_st,
       lend = NULL;
       audio_driver_sink_refused(audio_st);
       if (!audio_st->pipe_threaded)
-         audio_driver_sink_update(audio_st, cpu_features_get_time_usec());
+         audio_driver_sink_poll(audio_st);
    }
 }
 
@@ -4819,14 +5014,19 @@ static bool audio_driver_inline_process(audio_driver_state_t *audio_st,
    size_t left = frames;
    size_t frame;
    const uint8_t *source = (const uint8_t*)data;
-   retro_time_t old_time = audio_st->last_flush_time;
-   retro_time_t old_delta = audio_st->avg_flush_delta, source_time;
-   double old_expected = audio_st->avg_expected_delta;
+   retro_time_t old_time, old_delta, source_time;
+   double old_expected;
    double duration = slowmotion ? slowmotion_ratio : 1.0;
    uint64_t bits;
    uint32_t tempo, cutoff;
    bool supported, follow;
    if (!t) return false;
+   /* An asked reset first, so a restore below cannot bring back what it
+    * cleared. */
+   audio_driver_ff_mult_sync(audio_st);
+   old_time     = audio_st->last_flush_time;
+   old_delta    = audio_st->avg_flush_delta;
+   old_expected = audio_st->avg_expected_delta;
    follow = audio_driver_ff_follows(audio_st, (snap & AUDIO_SNAP_FF_SPEEDUP) != 0);
    frame = t->channels * (floating ? sizeof(float) : sizeof(int16_t));
    supported = floating == t->floating && !audio_st->extra.pending
@@ -4842,9 +5042,15 @@ static bool audio_driver_inline_process(audio_driver_state_t *audio_st,
       && duration >= 1.0 / 32.0 && duration <= 4.0;
    if (!supported)
    {
-      audio_st->last_flush_time = old_time;
-      audio_st->avg_flush_delta = old_delta;
-      audio_st->avg_expected_delta = old_expected;
+      /* Restored only for a Speedup fallback, which may measure this
+       * interval again; otherwise every later flush would measure from
+       * the old stamp. */
+      if (snap & AUDIO_SNAP_FF_SPEEDUP)
+      {
+         audio_st->last_flush_time = old_time;
+         audio_st->avg_flush_delta = old_delta;
+         audio_st->avg_expected_delta = old_expected;
+      }
       if (!t->bypassed)
       {
          bool pending = audio_st->extra.pending;
@@ -5056,6 +5262,10 @@ bool audio_driver_init_internal(void *settings_data, bool audio_cb_inited)
     * has audio brought up by that reinit and again by drivers_init(). */
    if (audio_driver_st.context_audio_data)
       audio_driver_deinit_for_reinit();
+   /* A device brought up while away is stopped again before the
+    * runloop next waits */
+   audio_driver_st.away         = false;
+   audio_driver_st.away_stopped = false;
 
    convert_s16_to_float_init_simd();
    convert_float_to_s16_init_simd();
@@ -5160,7 +5370,7 @@ bool audio_driver_init_internal(void *settings_data, bool audio_cb_inited)
    if (     settings->bools.audio_threaded_pipeline
          && !audio_cb_inited
          && !audio_driver_st.current_audio->wait_writable)
-      RARCH_LOG("[Audio] Threaded pipeline requested, but driver \"%s\" "
+      RARCH_WARN("[Audio] Threaded pipeline requested, but driver \"%s\" "
             "has no wait_writable(); using the inline pipeline.\n",
             audio_driver_st.current_audio->ident);
 
@@ -5222,6 +5432,9 @@ bool audio_driver_init_internal(void *settings_data, bool audio_cb_inited)
       retro_atomic_int_init(&audio_driver_st.pipe_stalled, 0);
       retro_atomic_store_release_int(&audio_driver_st.pipe_ff_mult_q16, 65536);
       audio_driver_ff_mult_reset(&audio_driver_st);
+      retro_atomic_int_init(&audio_driver_st.ff_reset_req, 0);
+      retro_atomic_size_init(&audio_driver_st.pipe_ff_frames, 0);
+      audio_driver_st.pipe_ff_held = false;
       retro_atomic_int_init(&audio_driver_st.pipe_data_gen, 0);
       retro_atomic_int_init(&audio_driver_st.pipe_wake, 0);
       if (     !retro_eventcount_init(&audio_driver_st.pipe_space)
@@ -5242,7 +5455,7 @@ bool audio_driver_init_internal(void *settings_data, bool audio_cb_inited)
       AUDIO_FLAGS_SET(&audio_driver_st, AUDIO_FLAG_PIPELINE_THREADED);
       audio_driver_st.pipe_threaded       = true;
       retro_atomic_int_init(&audio_driver_st.pipe_consumer_gone, 0);
-      RARCH_LOG("[Audio] Threaded pipeline: ring holds %u frames of %s core audio.\n",
+      RARCH_LOG("[Audio] Threaded pipeline: Ring holds %u frames of %s core audio.\n",
             (unsigned)(audio_driver_st.pipe_ring.capacity / audio_driver_st.pipe_frame_bytes),
             audio_driver_st.pipe_float ? "float" : "int16");
    }
@@ -5389,7 +5602,7 @@ bool audio_driver_init_internal(void *settings_data, bool audio_cb_inited)
       {
          audio_driver_st.virtualize   = true;
          audio_driver_st.upmix_frames = frames;
-         RARCH_LOG("[Audio] Headphone virtual surround: the stereo mix goes through a virtual 5.1 to two ears.\n");
+         RARCH_LOG("[Audio] Headphone virtual surround: The stereo mix goes through a virtual 5.1 to two ears.\n");
       }
       else
       {
@@ -5438,7 +5651,7 @@ bool audio_driver_init_internal(void *settings_data, bool audio_cb_inited)
    if (!audio_driver_resampler_realloc(&audio_driver_st,
             settings->bools.audio_resampler_hq_oversampling))
    {
-      RARCH_ERR("Failed to initialize resampler \"%s\".\n",
+      RARCH_ERR("[Audio] Failed to initialize resampler: \"%s\".\n",
             audio_driver_st.resampler_ident);
       AUDIO_FLAGS_CLEAR(&audio_driver_st, AUDIO_FLAG_ACTIVE);
    }
@@ -5484,7 +5697,7 @@ bool audio_driver_init_internal(void *settings_data, bool audio_cb_inited)
       audio_driver_st.resampler_int16_reset   = rs.reset;
       audio_driver_st.resampler_int16_sibling = rs.sibling;
       if (audio_driver_st.resampler_int16_process)
-         RARCH_LOG("[Audio] %s resampler: integer s16 path %s.\n",
+         RARCH_LOG("[Audio] Resampler \"%s\": integer s16 path %s.\n",
                rs_ident,
                audio_driver_st.resampler_data_int16
                      ? "available" : "unavailable");
@@ -5652,6 +5865,7 @@ bool audio_driver_init_internal(void *settings_data, bool audio_cb_inited)
              || (AUDIO_FLAGS_GET(&audio_driver_st) & AUDIO_FLAG_PIPELINE_THREADED)))
       audio_driver_start(false);
 
+   audio_driver_presentation_changed = false;
    return true;
 
 error:
@@ -5660,6 +5874,9 @@ error:
 
 void audio_driver_pipeline_consumer_exit(void)
 {
+#ifdef HAVE_PYROWAVE
+   record_pyrowave_receiver_audio_control(true);
+#endif
    /* Release: the consumer's loop is done before the word that says so. */
    retro_atomic_store_release_int(&audio_driver_st.pipe_consumer_gone, 1);
 }
@@ -5876,7 +6093,7 @@ void audio_driver_state_unlock(void)
 
 int audio_driver_record_tap_install(struct record_audio_tap *tap)
 {
-#if defined(HAVE_RECORD_MEDIACODEC) || defined(RECORD_AUDIO_TAP_TEST)
+#if defined(HAVE_RECORD_MEDIACODEC) || defined(HAVE_PYROWAVE) || defined(RECORD_AUDIO_TAP_TEST)
    audio_driver_state_t *s = &audio_driver_st;
    struct record_audio_tap *cur;
    if (!tap)
@@ -5920,7 +6137,7 @@ int audio_driver_record_tap_install(struct record_audio_tap *tap)
 
 bool audio_driver_record_tap_remove(struct record_audio_tap *tap)
 {
-#if defined(HAVE_RECORD_MEDIACODEC) || defined(RECORD_AUDIO_TAP_TEST)
+#if defined(HAVE_RECORD_MEDIACODEC) || defined(HAVE_PYROWAVE) || defined(RECORD_AUDIO_TAP_TEST)
    audio_driver_state_t *s = &audio_driver_st;
    bool ready;
    if (!tap)
@@ -6253,7 +6470,7 @@ static void audio_driver_requests_apply(audio_driver_state_t *audio_st,
             /* Without the threaded pipeline the ramp's arming is the
              * submitter's, as is the rest of a pause and a resume. */
             if (!audio_st->pipe_threaded)
-               audio_st->fade_in_pending = false;
+               retro_atomic_store_release_int(&audio_st->fade_in_pending, 0);
             audio_driver_pause_tail(audio_st, audio_st->current_audio,
                   write_tail);
             break;
@@ -6262,7 +6479,7 @@ static void audio_driver_requests_apply(audio_driver_state_t *audio_st,
                bool topup = retro_atomic_load_acquire_int(
                      &audio_st->pipe_resume_topup) != 0;
                if (!audio_st->pipe_threaded && topup)
-                  audio_st->fade_in_pending = true;
+                  retro_atomic_store_release_int(&audio_st->fade_in_pending, 1);
                audio_driver_resume_reset(audio_st, topup);
             }
             break;
@@ -6419,6 +6636,10 @@ void audio_driver_pause_fade(bool paused)
    const audio_driver_t *audio    = audio_st->current_audio;
    bool was_silenced;
 
+   /* The paused interval is not a flush interval. Asked of whichever
+    * thread measures (see audio_driver_ff_mult_invalidate()). */
+   audio_driver_ff_mult_invalidate(audio_st);
+
    if (     !audio
          || !audio->write
          || !audio_st->context_audio_data
@@ -6460,9 +6681,9 @@ void audio_driver_pause_fade(bool paused)
        * inside the menu it paused), and ramping audio that never
        * stopped is a dip in the middle of it. */
       if (paused)
-         audio_st->fade_in_pending = false;
+         retro_atomic_store_release_int(&audio_st->fade_in_pending, 0);
       else if (was_silenced)
-         audio_st->fade_in_pending = true;
+         retro_atomic_store_release_int(&audio_st->fade_in_pending, 1);
       audio_driver_request_post(audio_st,
             paused ? &audio_st->pipe_tail_seq : &audio_st->pipe_resume_seq);
       audio_driver_pipeline_signal(audio_st);
@@ -6474,7 +6695,7 @@ void audio_driver_pause_fade(bool paused)
 #else
    if (paused)
    {
-      audio_st->fade_in_pending = false;
+      retro_atomic_store_release_int(&audio_st->fade_in_pending, 0);
       audio_driver_pause_tail(audio_st, audio, true);
    }
    else
@@ -6482,7 +6703,7 @@ void audio_driver_pause_fade(bool paused)
       /* Ramp the first frames of whatever comes back, in audio_driver_flush;
        * only when the stream was actually taken down. */
       if (was_silenced)
-         audio_st->fade_in_pending = true;
+         retro_atomic_store_release_int(&audio_st->fade_in_pending, 1);
       audio_driver_resume_reset(audio_st, was_silenced);
    }
 #endif
@@ -6546,15 +6767,21 @@ static bool audio_driver_ff_drain(audio_driver_state_t *audio_st,
    return false;
 }
 
+/* Takes the resume ramp owed, if one is: armed on the main thread,
+ * taken on the thread that submits, by fetch-and with zero (exchange is
+ * not on every retro_atomic.h backend). */
+static INLINE bool audio_driver_fade_take(audio_driver_state_t *audio_st)
+{
+   return retro_atomic_load_acquire_int(&audio_st->fade_in_pending)
+      && retro_atomic_fetch_and_int(&audio_st->fade_in_pending, 0);
+}
+
 /* Arms the resume ramp owed since the last resume. Under the state lock,
  * on the flush that carries the core's first audio. */
 static void audio_driver_arm_resume(audio_driver_state_t *audio_st)
 {
-   if (audio_st->fade_in_pending)
-   {
+   if (audio_driver_fade_take(audio_st))
       audio_st->fade_in_frames  = AUDIO_PAUSE_TAIL_FRAMES;
-      audio_st->fade_in_pending = false;
-   }
 }
 
 void audio_driver_pipeline_wake(void)
@@ -7084,19 +7311,25 @@ static void audio_driver_submit_width(audio_driver_state_t *audio_st,
                 & AUDIO_SNAP_FF_SPEEDUP) != 0))
       {
          /* The first frame of a hold publishes the seed, so the tempo
-          * lands with this frame's source rather than a frame later. */
-         if (!audio_st->last_flush_time && !audio_st->pipe_ff_frames)
+          * lands with this frame's source rather than a frame later.
+          * Known from this thread's own state: the measurement is the
+          * main thread's. */
+         if (!audio_st->pipe_ff_held)
          {
             double ratio = audio_driver_snapshot_ffratio(audio_st);
+            audio_st->pipe_ff_held = true;
             if (ratio > 1.0)
                retro_atomic_store_release_int(&audio_st->pipe_ff_mult_q16,
                      (int)(65536.0 / ratio));
          }
-         audio_st->pipe_ff_frames = frames > SIZE_MAX - audio_st->pipe_ff_frames
-            ? SIZE_MAX : audio_st->pipe_ff_frames + frames;
+         retro_atomic_fetch_add_size(&audio_st->pipe_ff_frames, frames);
       }
       else
-         audio_driver_ff_mult_reset(audio_st);
+      {
+         /* Out of the hold: the measurement is asked to start again. */
+         audio_st->pipe_ff_held = false;
+         audio_driver_ff_mult_invalidate(audio_st);
+      }
       if (len && (audio_st->pipe_transport_follow & AUDIO_TRANSPORT_UPDATE)
             && !audio_driver_transport_update_runloop(audio_st))
          len = 0;
@@ -7108,11 +7341,10 @@ static void audio_driver_submit_width(audio_driver_state_t *audio_st,
 
       /* The resume ramp belongs to the core's first audio, not to
        * whatever the consumer flushes next: mark where that starts. */
-      if (from_core && audio_st->fade_in_pending)
+      if (from_core && audio_driver_fade_take(audio_st))
       {
          audio_driver_pipe_fade_publish(audio_st, true,
                retro_atomic_load_relaxed_size(&audio_st->pipe_ring.head));
-         audio_st->fade_in_pending = false;
       }
 
       /* Where the producer stops short of a full ring; see
@@ -7239,7 +7471,7 @@ static void audio_driver_submit_width(audio_driver_state_t *audio_st,
             }
          }
       }
-      audio_driver_sink_update(audio_st, cpu_features_get_time_usec());
+      audio_driver_sink_poll(audio_st);
       /* No wake here: the consumer is woken once per frame by
        * audio_driver_pipeline_signal(), from the frame end and from the
        * other per-frame producers. Waking per publish would have a core
@@ -7266,6 +7498,144 @@ static void audio_driver_submit_width(audio_driver_state_t *audio_st,
             is_slowmotion, is_fastforward);
    audio_driver_inline_release(audio_st);
 }
+
+#ifdef HAVE_PYROWAVE
+static bool audio_driver_pyrowave_position(record_pyrowave_audio_clock_t *clock,
+      audio_presentation_position_t *device, record_pyrowave_clock_position_t *source)
+{
+   audio_driver_state_t *st = &audio_driver_st;
+   const audio_driver_t *audio = st->current_audio;
+   if (!audio || !st->context_audio_data || !audio->presentation_position
+         || !audio->presentation_position(st->context_audio_data, device))
+   { record_pyrowave_audio_clock_fail(clock); return false; }
+   return record_pyrowave_audio_clock_observe(clock, device, source);
+}
+
+bool audio_driver_pyrowave_poll(record_pyrowave_audio_clock_t *clock,
+      record_pyrowave_clock_position_t *source)
+{
+   audio_driver_state_t *st = &audio_driver_st;
+   const audio_driver_t *audio = st->current_audio;
+   audio_presentation_position_t device;
+   bool result;
+   if (!source || !clock) return false;
+   memset(source, 0, sizeof(*source));
+   if (!(AUDIO_FLAGS_GET(st) & AUDIO_FLAG_ACTIVE) || !audio_driver_inline_claim(st)) return false;
+   result = audio_driver_pyrowave_position(clock, &device, source);
+   if (result && audio_driver_pyrowave_pending == clock && st->pipe_pending_bytes
+         && record_pyrowave_audio_clock_writable(clock))
+   {
+      size_t fb = audio_driver_dev_frame_bytes(st);
+      size_t bytes = st->pipe_pending_bytes;
+      ssize_t written;
+      size_t room = audio->wait_writable ? audio->wait_writable(st->context_audio_data, bytes) : 0;
+      if (room > bytes) room = bytes;
+      room -= room % fb;
+      if (room)
+      {
+         audio_driver_pyrowave_output = clock;
+         written = audio->write(st->context_audio_data, st->pipe_pending, room);
+         audio_driver_pyrowave_written(st, written, fb);
+         audio_driver_pyrowave_output = NULL;
+         if (written < 0 || (size_t)written > room || (size_t)written % fb)
+            record_pyrowave_audio_clock_fail(clock);
+         else if (written)
+         {
+            st->pipe_pending += written; st->pipe_pending_bytes -= written;
+            st->sink_accepted += (uint64_t)written / fb;
+         }
+         if (!st->pipe_pending_bytes)
+         { st->pipe_pending = NULL; audio_driver_pyrowave_pending = NULL; }
+         result = audio_driver_pyrowave_position(clock, &device, source);
+      }
+   }
+   audio_driver_inline_release(st);
+   return result;
+}
+
+ssize_t audio_driver_pyrowave_submit(record_pyrowave_audio_clock_t *clock,
+      const int16_t *samples, size_t frames, unsigned channels, uint64_t first)
+{
+   audio_driver_state_t *st = &audio_driver_st;
+   audio_presentation_position_t device;
+   record_pyrowave_clock_position_t source;
+   size_t n, i;
+   if (!clock || !samples || !frames || (channels != 1 && channels != 2)) return -1;
+   if (!audio_driver_pyrowave_poll(clock, &source))
+      return record_pyrowave_audio_clock_failed(clock) ? -1 : 0;
+   if (record_pyrowave_audio_clock_pending(clock)) return 0;
+   if (st->pipe_threaded || st->inline_transport || !st->input_data || !st->output_samples_buf
+#ifdef HAVE_DSP_FILTER
+         || AUDIO_DRIVER_PTR_GET(&st->dsp)
+#endif
+         || (st->pipe_pending_bytes && audio_driver_pyrowave_pending != clock))
+   { record_pyrowave_audio_clock_fail(clock); return -1; }
+   if (audio_driver_core_silenced() || (retro_atomic_load_acquire_int(&st->runloop_snapshot)
+            & AUDIO_SNAP_PAUSED) || !audio_driver_inline_claim(st)) return 0;
+   if (!audio_driver_pyrowave_position(clock, &device, &source))
+   { audio_driver_inline_release(st); return -1; }
+   n = st->input_data_length / (2 * sizeof(float));
+   if (n > 512) n = 512;
+   if (n > frames) n = frames;
+   if (!n || !record_pyrowave_audio_clock_begin(clock, first, (uint32_t)n))
+   { audio_driver_inline_release(st); return 0; }
+   /* One conversion, including mono duplication, into owned SRC input. */
+   for (i = 0; i < n; i++)
+   {
+      st->input_data[2 * i] = samples[channels * i] * (1.0f / 32768.0f);
+      st->input_data[2 * i + 1] = samples[channels * i + channels - 1] * (1.0f / 32768.0f);
+   }
+   audio_driver_pyrowave_lend = device.lend_complete;
+   audio_driver_pyrowave_output = clock;
+   audio_driver_arm_resume(st);
+   audio_driver_flush(st, 1.0f, st->input_data, n * 2, true, false, false);
+   audio_driver_pyrowave_output = NULL;
+   if (st->pipe_pending_bytes) audio_driver_pyrowave_pending = clock;
+   else if (record_pyrowave_audio_clock_pending(clock)) record_pyrowave_audio_clock_fail(clock);
+   audio_driver_inline_release(st);
+   return record_pyrowave_audio_clock_failed(clock) ? -1 : (ssize_t)n;
+}
+
+ssize_t audio_driver_pyrowave_silence(record_pyrowave_audio_clock_t *clock)
+{
+   audio_driver_state_t *st = &audio_driver_st;
+   audio_presentation_position_t device;
+   record_pyrowave_clock_position_t source;
+   size_t frames, fb;
+   ssize_t written;
+   if (!audio_driver_pyrowave_poll(clock, &source))
+      return record_pyrowave_audio_clock_failed(clock) ? -1 : 0;
+   if (record_pyrowave_audio_clock_pending(clock) || !audio_driver_inline_claim(st)) return 0;
+   if (!audio_driver_pyrowave_position(clock, &device, &source))
+   { audio_driver_inline_release(st); return -1; }
+   if (device.silence_continuous)
+   { audio_driver_inline_release(st); return 0; }
+   if (!st->output_samples_buf || !st->output_samples_buf_length)
+   {
+      record_pyrowave_audio_clock_fail(clock);
+      audio_driver_inline_release(st); return -1;
+   }
+   frames = st->output_samples_buf_length / (2 * sizeof(float));
+   if (frames > 256) frames = 256;
+   memset(st->output_samples_buf, 0, frames * 2 * sizeof(float));
+   audio_driver_flush_finish(st, st->output_samples_buf, frames, true, AUDIO_FLAGS_GET(st));
+   fb = audio_driver_dev_frame_bytes(st);
+   written = audio_driver_write_frames(st, st->current_audio, st->output_samples_buf, frames, true, true);
+   if (written < 0 || (size_t)written % fb) record_pyrowave_audio_clock_fail(clock);
+   else st->sink_accepted += (uint64_t)written / fb;
+   audio_driver_inline_release(st);
+   return record_pyrowave_audio_clock_failed(clock) ? -1 : written;
+}
+
+void audio_driver_pyrowave_detach(record_pyrowave_audio_clock_t *clock)
+{
+   if (audio_driver_pyrowave_pending == clock)
+   {
+      audio_driver_st.pipe_pending = NULL; audio_driver_st.pipe_pending_bytes = 0;
+      audio_driver_pyrowave_pending = NULL;
+   }
+}
+#endif
 
 #ifdef HAVE_THREADS
 /* Keep infrequent retries out of the steady-state consumer's code path. */
@@ -9654,7 +10024,8 @@ static bool audio_driver_mixer_get_free_stream_slot(
 
 static bool audio_driver_mixer_add_stream_internal(
       audio_mixer_stream_params_t *params, audio_mixer_voice_t **out_voice,
-      size_t *out_serial, audio_mixer_sound_t *prepared)
+      size_t *out_serial, audio_mixer_sound_t *prepared,
+      const audio_mixer_observer_t *observer)
 {
    unsigned free_slot            = 0;
    audio_mixer_voice_t *voice    = NULL;
@@ -9772,13 +10143,19 @@ static bool audio_driver_mixer_add_stream_internal(
    #endif
             break;
          case AUDIO_MIXER_TYPE_M4A:
-   #ifdef HAVE_RAAC
-            handle = audio_mixer_load_m4a(buf, params->bufsize);
+   #if defined(HAVE_RAAC) || defined(HAVE_RAC3)
+            handle = audio_mixer_load_m4a_track_avail(buf, params->bufsize,
+                  params->avail ? params->avail : params->bufsize, -1);
    #endif
             break;
          case AUDIO_MIXER_TYPE_AC3:
    #ifdef HAVE_RAC3
             handle = audio_mixer_load_ac3(buf, params->bufsize);
+   #endif
+            break;
+         case AUDIO_MIXER_TYPE_WMA:
+   #ifdef HAVE_RWMA
+            handle = audio_mixer_load_wma(buf, params->bufsize);
    #endif
             break;
          case AUDIO_MIXER_TYPE_LPCM:
@@ -9834,6 +10211,8 @@ static bool audio_driver_mixer_add_stream_internal(
                params->buf_owner, params->buf_owner_free);
 
    }
+
+   if (observer) audio_mixer_sound_set_observer(handle, observer);
 
    /* Claim the slot and start the voice. */
    audio_driver_mixer_hold();
@@ -9943,13 +10322,20 @@ bool audio_driver_mixer_prepare_format(unsigned *rate, bool *s16)
 
 bool audio_driver_mixer_add_stream(audio_mixer_stream_params_t *params)
 {
-   return audio_driver_mixer_add_stream_internal(params, NULL, NULL, NULL);
+   return audio_driver_mixer_add_stream_internal(params, NULL, NULL, NULL, NULL);
 }
 
 bool audio_driver_mixer_add_stream_clocked(audio_mixer_stream_params_t *params,
       audio_mixer_voice_t **voice, size_t *serial)
 {
-   return audio_driver_mixer_add_stream_internal(params, voice, serial, NULL);
+   return audio_driver_mixer_add_stream_internal(params, voice, serial, NULL, NULL);
+}
+
+bool audio_driver_mixer_add_stream_observed(audio_mixer_stream_params_t *params,
+      audio_mixer_voice_t **voice, size_t *serial,
+      const audio_mixer_observer_t *observer)
+{
+   return audio_driver_mixer_add_stream_internal(params, voice, serial, NULL, observer);
 }
 
 bool audio_driver_mixer_add_prepared_stream(audio_mixer_stream_params_t *params,
@@ -9972,7 +10358,7 @@ bool audio_driver_mixer_add_prepared_stream(audio_mixer_stream_params_t *params,
       audio_mixer_destroy(sound);
       return false;
    }
-   return audio_driver_mixer_add_stream_internal(params, voice, serial, sound);
+   return audio_driver_mixer_add_stream_internal(params, voice, serial, sound, NULL);
 }
 
 int64_t audio_driver_mixer_stream_byte_tell(unsigned i)
@@ -10387,6 +10773,9 @@ bool audio_driver_mixer_toggle_mute(void)
 
 bool audio_driver_enable_callback(void)
 {
+#ifdef HAVE_PYROWAVE
+   if (record_pyrowave_receiver_audio_enabled()) return true;
+#endif
    if (!audio_driver_st.callback.callback)
       return false;
    if (audio_driver_st.callback.set_state)
@@ -10396,6 +10785,9 @@ bool audio_driver_enable_callback(void)
 
 bool audio_driver_disable_callback(void)
 {
+#ifdef HAVE_PYROWAVE
+   if (record_pyrowave_receiver_audio_enabled()) return true;
+#endif
    if (!audio_driver_st.callback.callback)
       return false;
 
@@ -10426,6 +10818,13 @@ bool audio_driver_callback(void)
       || (   (snap & AUDIO_SNAP_MENU_PAUSES)
           && (snap & AUDIO_SNAP_MENU_ALIVE)
           && (snap & AUDIO_SNAP_ALLOW_PAUSE));
+#ifdef HAVE_PYROWAVE
+   record_pyrowave_receiver_audio_control(false);
+   if (record_pyrowave_receiver_audio_enabled())
+   {
+      return record_pyrowave_receiver_audio_run();
+   }
+#endif
 
 #ifdef HAVE_THREADS
    if (audio_driver_st.pipe_threaded)
@@ -10458,13 +10857,14 @@ bool audio_driver_callback(void)
 
    /* This callback owns inline source timing; the main frame must not reset it. */
    if (core_paused || !(snap & AUDIO_SNAP_FASTMOTION))
-      audio_driver_ff_mult_reset(&audio_driver_st);
+      audio_driver_ff_mult_invalidate(&audio_driver_st);
 
    if (!core_paused)
    {
       /* Counted at every device write this thread makes, whichever
        * route the core's samples take to it. */
       uint64_t offered = audio_driver_st.sink_offered_raw;
+      uint64_t accepted = audio_driver_st.sink_accepted;
       if (audio_driver_st.inline_transport)
          audio_driver_st.inline_transport->source_progress = false;
 
@@ -10476,6 +10876,7 @@ bool audio_driver_callback(void)
 
       /* Bounded stretch lookahead may consume several batches before a write. */
       if (audio_driver_st.sink_offered_raw != offered
+            || audio_driver_st.sink_accepted != accepted
             || (audio_driver_st.inline_transport
                && audio_driver_st.inline_transport->source_progress))
          return true;
@@ -10487,6 +10888,9 @@ bool audio_driver_callback(void)
 
 bool audio_driver_has_callback(void)
 {
+#ifdef HAVE_PYROWAVE
+   if (record_pyrowave_receiver_audio_enabled()) return true;
+#endif
    return audio_driver_st.callback.callback != NULL;
 }
 
@@ -10518,9 +10922,17 @@ bool audio_driver_start(bool is_shutdown)
       AUDIO_FLAGS_CLEAR(audio_st, AUDIO_FLAG_STARTED);
       goto error;
    }
+   /* Started while away, by a reinit or by the background save: the
+    * runloop stops it again before it next waits */
+   audio_st->away         = false;
+   audio_st->away_stopped = false;
 
-   RARCH_DBG("[Audio] Started audio driver \"%s\" (is_shutdown=%s)\n",
-         audio_driver_get_ident(), is_shutdown ? "true" : "false");
+   if (!is_shutdown)
+      RARCH_DBG("[Audio] Started audio driver: \"%s\".\n",
+            audio_driver_get_ident());
+   else
+      RARCH_DBG("[Audio] Shutdown audio driver: \"%s\".\n",
+            audio_driver_get_ident());
 
    return true;
 
@@ -11334,7 +11746,18 @@ bool audio_driver_set_input_rate(double input)
 #endif
          || settings->bools.audio_time_stretch
          || settings->bools.audio_time_stretch_lowpass)
+   {
+      /* An intentionally idle output has no resampler or device to restart. */
+      if (     !(AUDIO_FLAGS_GET(audio_st) & AUDIO_FLAG_ACTIVE)
+            && !audio_st->context_audio_data && !audio_st->resampler_data
+            && (!settings->bools.audio_enable
+               || (audio_st->current_audio && !audio_st->current_audio->init)))
+      {
+         audio_st->input = (float)input;
+         return true;
+      }
       return false;
+   }
 #ifdef HAVE_THREADS
    if (audio_st->pipe_transport_mode != AUDIO_TRANSPORT_NONE)
       return false;
@@ -11528,7 +11951,7 @@ bool audio_driver_stop(void)
    if (stopped)
    {
       /* The stopped interval is not part of the source cadence. */
-      audio_driver_ff_mult_reset(audio_st);
+      audio_driver_ff_mult_invalidate(audio_st);
 #ifdef HAVE_THREADS
       retro_atomic_store_release_int(&audio_st->pipe_ff_mult_q16, 65536);
 #endif
@@ -11566,11 +11989,56 @@ bool audio_driver_stop(void)
          }
       }
       AUDIO_FLAGS_CLEAR(audio_st, AUDIO_FLAG_STARTED);
-      RARCH_DBG("[Audio] Stopped audio driver \"%s\".\n",
+      RARCH_DBG("[Audio] Stopped audio driver: \"%s\".\n",
             audio_driver_get_ident());
    }
 
    return stopped;
+}
+
+void audio_driver_set_away(bool away)
+{
+   audio_driver_state_t *audio_st = &audio_driver_st;
+#ifdef HAVE_MICROPHONE
+   microphone_driver_state_t *mic_st = &mic_driver_st;
+   retro_microphone_t    *microphone = &mic_st->microphone;
+#endif
+   audio_st->away = away;
+   if (away)
+   {
+      if (     !audio_st->away_stopped
+            && (AUDIO_FLAGS_GET(audio_st) & AUDIO_FLAG_STARTED)
+            && audio_driver_stop())
+         audio_st->away_stopped = true;
+#ifdef HAVE_MICROPHONE
+      /* A capture stream left open records in the background and keeps
+       * the device awake as playback does */
+      if (     !mic_st->away_stopped
+            && mic_st->driver
+            && mic_st->driver_context
+            && (microphone->flags & (MICROPHONE_FLAG_ACTIVE
+                  | MICROPHONE_FLAG_ENABLED | MICROPHONE_FLAG_PENDING))
+               == (MICROPHONE_FLAG_ACTIVE | MICROPHONE_FLAG_ENABLED)
+            && mic_st->driver->mic_alive(mic_st->driver_context,
+               microphone->microphone_context)
+            && microphone_driver_stop())
+         mic_st->away_stopped = true;
+#endif
+      return;
+   }
+   if (audio_st->away_stopped)
+   {
+      audio_st->away_stopped = false;
+      if (audio_st->context_audio_data)
+         audio_driver_start(false);
+   }
+#ifdef HAVE_MICROPHONE
+   if (mic_st->away_stopped)
+   {
+      mic_st->away_stopped = false;
+      microphone_driver_start();
+   }
+#endif
 }
 
 #ifdef HAVE_REWIND
@@ -11736,7 +12204,7 @@ bool audio_compute_buffer_statistics(audio_statistics_t *stats)
 }
 
 #ifdef HAVE_MENU
-void audio_driver_menu_sample(bool by_clock)
+void audio_driver_menu_sample(retro_time_t now)
 {
    static int16_t samples_buf[1024]       = {0};
    settings_t *settings                   = config_get_ptr();
@@ -11781,13 +12249,12 @@ void audio_driver_menu_sample(bool by_clock)
          || info->sample_rate <= 0.0 || info->fps <= 0.0)
       return;
    frames = floor(info->sample_rate / info->fps);
-   if (by_clock)
+   if (now)
    {
       /* What has played since the last feed, carrying the part of a
        * frame that did not make a whole one. The first feed is one
        * content frame; a gap longer than a tenth of a second is a
        * stall or a return to the menu, not time to make up. */
-      retro_time_t now = cpu_features_get_time_usec();
       if (audio_st->menu_feed_last)
       {
          retro_time_t elapsed = now - audio_st->menu_feed_last;
@@ -11813,7 +12280,7 @@ void audio_driver_menu_sample(bool by_clock)
       return;
    sample_count = (unsigned)frames * 2;
    /* Less than a frame has played since the last feed */
-   if (by_clock && !sample_count)
+   if (now && !sample_count)
       return;
 
    if ((AUDIO_FLAGS_GET(audio_st) & AUDIO_FLAG_SUSPENDED))
@@ -11832,7 +12299,7 @@ void audio_driver_menu_sample(bool by_clock)
     * from then on. Only what the device takes now is written, keeping
     * half its buffer as the blocking path does; time it could not take
     * is not made up. The recording still gets all of it. */
-   if (by_clock && device_count && audio_st->callback.callback)
+   if (now && device_count && audio_st->callback.callback)
    {
       const audio_driver_t *audio = audio_st->current_audio;
       size_t room = 0;
@@ -12324,7 +12791,7 @@ static bool mic_driver_open_mic_internal(retro_microphone_t* microphone)
    microphone->resampler_int16_process = NULL;
    microphone->resampler_int16_free    = NULL;
    if (fabs(microphone->orig_ratio - 1.0f) < 1e-8)
-      RARCH_LOG("[Microphone] Resample path: none (rates match)\n");
+      RARCH_LOG("[Microphone] Resampler path: none (rates match).\n");
    else
    {
       const retro_resampler_t *backend =
@@ -12352,10 +12819,10 @@ static bool mic_driver_open_mic_internal(retro_microphone_t* microphone)
                mic_st->resampler_quality,
                microphone->orig_ratio))
       {
-         RARCH_ERR("[Microphone] Failed to initialize resampler \"%s\".\n", mic_st->resampler_ident);
+         RARCH_ERR("[Microphone] Failed to initialize resampler: \"%s\".\n", mic_st->resampler_ident);
          goto error;
       }
-      RARCH_LOG("[Microphone] Resample path: %s\n",
+      RARCH_LOG("[Microphone] Resampler path: \"%s\".\n",
             microphone->resampler_data_int16
                   ? "integer s16 (no float round-trip)" : "float");
    }
@@ -12382,7 +12849,7 @@ static bool mic_driver_open_mic_internal(retro_microphone_t* microphone)
       if (     retro_eventcount_init(&microphone->capture_park)
             && (microphone->capture_thread = sthread_create(
                   microphone_driver_capture_thread, mic_st)))
-         RARCH_LOG("[Microphone] Threaded capture: the worker owns the read"
+         RARCH_LOG("[Microphone] Threaded capture: The worker owns the read"
                " and the resampler.\n");
       else
       {
@@ -12584,12 +13051,45 @@ static size_t microphone_driver_flush(
 #endif
    size_t bytes_to_read = MIN(mic_st->input_frames_length, num_frames * sample_size);
    size_t frames_to_enqueue;
-   int bytes_read       = mic_st->driver->read(
+   int bytes_read;
+
+   /* 16-bit at the requested rate has nothing to change: the device
+    * reads straight into the ring. With no room, the read below still
+    * drains it. */
+   if (     sample_size == sizeof(int16_t)
+         && fabs((double)microphone->effective_params.rate
+            / (double)microphone->actual_params.rate - 1.0) < 1e-8)
+   {
+      void  *span = NULL;
+      size_t want = retro_spsc_write_begin(&microphone->outgoing_samples, &span);
+      size_t room = microphone_outgoing_room(microphone);
+      if (want > room)
+         want = room;
+      if (want > num_frames * sizeof(int16_t))
+         want = num_frames * sizeof(int16_t);
+      want &= ~(size_t)1;
+      if (want && span)
+      {
+         bytes_read = mic_st->driver->read(mic_st->driver_context,
+               microphone->microphone_context, span, want);
+         if (bytes_read < 0)
+            bytes_read = 0;
+         if ((size_t)bytes_read > want)
+            bytes_read = (int)want;
+         bytes_read &= ~1;
+         retro_spsc_write_end(&microphone->outgoing_samples,
+               (size_t)bytes_read);
+         return (size_t)bytes_read / sizeof(int16_t);
+      }
+      retro_spsc_write_end(&microphone->outgoing_samples, 0);
+   }
+
+   /* First, get the most recent mic data */
+   bytes_read = mic_st->driver->read(
          mic_st->driver_context,
          microphone->microphone_context,
          mic_st->input_frames,
          bytes_to_read);
-   /* First, get the most recent mic data */
 
    if (bytes_read <= 0)
       return 0;

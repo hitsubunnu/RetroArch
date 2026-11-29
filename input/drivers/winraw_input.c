@@ -38,6 +38,7 @@ extern "C" {
 #include "winraw_mouse_buttons.h"
 
 #ifndef _XBOX
+#include <windowsx.h>
 #include "../../gfx/common/win32_common.h"
 #endif
 
@@ -98,6 +99,9 @@ typedef struct
     * per frame. Two writers doing read-modify-write here was a
     * lost-update race that no amount of atomicity would have fixed. */
    uint32_t pos;   /* x, y in the window: VIDEO_POS_PACK */
+   /* The window @pos is in: a screen's own, or 0 for the main one;
+    * written by winraw_poll() alone */
+   input_video_window_t window;
    /* Produced by the wndproc, drained once per frame by winraw_poll().
     * The snapshot in winraw_input_t::mice is single-threaded; only the
     * g_mice originals are ever accessed concurrently.
@@ -125,11 +129,23 @@ typedef struct
 #define WRAW_WHL_UP   (1 << 0)
 #define WRAW_WHL_DOWN (1 << 1)
 
-struct winraw_pointer_status
+/* Touches, as WM_POINTER* hands them: the window procedure fills a
+ * slot and publishes it by storing its id (plus one, so 0 is free),
+ * frees the slot of an id that goes down again first, and the poll
+ * reads them, with no lock, as dinput.c does. Here rather than in
+ * winraw_input_t: the window procedure has no driver to hand. */
+#define WINRAW_MAX_POINTERS 16
+
+struct winraw_pointer_slot
 {
-   struct winraw_pointer_status *next;
-   int pointer_id;
-   uint32_t pointer_pos;   /* VIDEO_POS_PACK */
+   retro_atomic_int_t id_plus1;  /* 0: free */
+   retro_atomic_int_t order;     /* when it went down */
+   retro_atomic_int_t pos;       /* VIDEO_POS_PACK, client coordinates */
+#ifdef HAVE_VIDEO_WINDOWS
+   /* The screen's own window it went down in, 0 for the main window */
+   retro_atomic_int_t window;
+   retro_atomic_int_t generation;
+#endif
 };
 
 /* Key events held until the end of a poll. A frame's worth is a
@@ -198,8 +214,6 @@ typedef struct
     * no longer owns that. */
    retro_atomic_int_t map_pending;
    HWND window;
-   /* Dummy head for easier iteration */
-   struct winraw_pointer_status pointer_head;
    RECT active_rect; /* Needed for checking for a windows size change */
    RECT prev_rect;   /* Needed for checking for a windows size change */
    int rect_delay;   /* Needed to delay resize of window */
@@ -211,6 +225,8 @@ typedef struct
    /* the window's focus, read once a poll: what the poll and the reads
     * of its frame go by, so that one frame does not act on two */
    bool focus;
+   /* ... and the keyboard's, which a screen's own window has too */
+   bool kb_focus;
    bool kb_clear_pending;
    /* "Background Keyboard Input": key reports are taken while the
     * window is not the active one too (as a sink only); kb_taking is
@@ -277,6 +293,16 @@ static winraw_mouse_t *g_mice        = NULL;
  * on another is not. */
 static retro_atomic_int_t winraw_focus_flag;
 #define winraw_focus (retro_atomic_load_acquire_int(&winraw_focus_flag) != 0)
+
+static struct winraw_pointer_slot winraw_pointers[WINRAW_MAX_POINTERS];
+static retro_atomic_int_t winraw_pointer_order;
+
+static void winraw_clear_pointers(void)
+{
+   unsigned i;
+   for (i = 0; i < WINRAW_MAX_POINTERS; i++)
+      retro_atomic_store_release_int(&winraw_pointers[i].id_plus1, 0);
+}
 
 /* Sync internal mouse coordinates with the OS cursor position.
  * Used after events such as window mode, size, and focus changes */
@@ -1522,7 +1548,7 @@ static void winraw_kev_deliver(winraw_input_t *wr)
       return;
 #ifdef HAVE_MENU
    /* keys typed elsewhere are not typed into the menu */
-   if (     !wr->focus
+   if (     !wr->kb_focus
          && menu_driver_alive())
    {
       wr->kev_n = 0;
@@ -1945,7 +1971,9 @@ static void *winraw_init(const char *joypad_driver)
 
    if (!wr)
       return NULL;
-   wr->focus = winraw_focus;
+   winraw_clear_pointers();
+   wr->focus    = winraw_focus;
+   wr->kb_focus = wr->focus;
 
    input_keymaps_init_keyboard_lut(rarch_key_map_winraw);
 
@@ -1978,12 +2006,21 @@ error:
  * the frontend now knows and this asks. */
 static void winraw_publish_pointers(winraw_input_t *wr)
 {
-   input_pointer_frame_t frame[MAX_USERS];
-   uint32_t touch_pos[16];
+   input_pointer_frame_t *frame         = input_driver_pointers_lend();
+   uint32_t *touch_pos                  = input_driver_touches_lend();
+   int order[WINRAW_MAX_POINTERS];
+#ifdef HAVE_VIDEO_WINDOWS
+   input_video_window_t *windows        =
+      input_driver_pointer_windows_lend();
+   input_video_window_t *touch_windows  =
+      input_driver_touch_windows_lend();
+#endif
    unsigned i;
+   unsigned frames;
+   unsigned flags                       = INPUT_POINTERS_BY_MOUSE_INDEX
+                                        | INPUT_POINTERS_GUN_BUTTONS_BOUND;
    unsigned touches                     = 0;
    unsigned count                       = wr->mouse_cnt;
-   struct winraw_pointer_status *touch  = wr->pointer_head.next;
 
    if (count > MAX_USERS)
       count = MAX_USERS;
@@ -2012,26 +2049,86 @@ static void winraw_publish_pointers(winraw_input_t *wr)
       frame[i].pos     = m->pos;
       frame[i].rel     = (uint32_t)m->dlt;
       frame[i].buttons = (uint16_t)buttons;
+#ifdef HAVE_VIDEO_WINDOWS
+      windows[i]       = m->window;
+#endif
    }
-   for (; touch && touches < 16; touch = touch->next)
-      touch_pos[touches++] = touch->pointer_pos;
+   /* The frontend reads the touches only beside a frame: with no raw
+    * mouse, one that neither moves nor presses and stands for nothing.
+    * The pointer and the lightgun's aim are then the touches alone, an
+    * index with none reading 0, as with no frame at all. */
+   frames = count;
+   if (!frames)
+   {
+      frame[0].pos     = 0;
+      frame[0].rel     = 0;
+      frame[0].buttons = 0;
+#ifdef HAVE_VIDEO_WINDOWS
+      windows[0].window     = 0;
+      windows[0].generation = 0;
+#endif
+      frames           = 1;
+      flags           |= INPUT_POINTERS_TOUCH_SLOTS
+                       | INPUT_POINTERS_GUN_AT_TOUCH;
+   }
+   /* the touches that are down, earliest first: a handful, so an
+    * insertion as each is taken is enough */
+   for (i = 0; i < WINRAW_MAX_POINTERS; i++)
+   {
+      unsigned j;
+      int o;
+      if (!retro_atomic_load_acquire_int(&winraw_pointers[i].id_plus1))
+         continue;
+      o = retro_atomic_load_relaxed_int(&winraw_pointers[i].order);
+      for (j = touches; j > 0 && o - order[j - 1] < 0; j--)
+      {
+         order[j]         = order[j - 1];
+         touch_pos[j]     = touch_pos[j - 1];
+#ifdef HAVE_VIDEO_WINDOWS
+         touch_windows[j] = touch_windows[j - 1];
+#endif
+      }
+      order[j]     = o;
+      touch_pos[j] = (uint32_t)retro_atomic_load_relaxed_int(
+            &winraw_pointers[i].pos);
+#ifdef HAVE_VIDEO_WINDOWS
+      touch_windows[j].window     = (unsigned)retro_atomic_load_relaxed_int(
+            &winraw_pointers[i].window);
+      touch_windows[j].generation = (unsigned)retro_atomic_load_relaxed_int(
+            &winraw_pointers[i].generation);
+#endif
+      touches++;
+   }
 
-   input_driver_publish_pointers(frame, count,
-         INPUT_POINTERS_BY_MOUSE_INDEX | INPUT_POINTERS_GUN_BUTTONS_BOUND);
+#ifdef HAVE_VIDEO_WINDOWS
+   input_driver_publish_window_pointers(frame, windows, frames, flags);
+   /* each one listed is there, and down */
+   input_driver_publish_window_touches(touch_pos, touch_windows, touches,
+         (1u << touches) - 1, (1u << touches) - 1);
+#else
+   input_driver_publish_pointers(frame, frames, flags);
    /* each one listed is there, and down */
    input_driver_publish_touches(touch_pos, touches,
          (1u << touches) - 1, (1u << touches) - 1);
+#endif
 }
 
 static void winraw_poll(void *data)
 {
    unsigned i;
    POINT crs_pos          = {0, 0};
+#ifdef HAVE_VIDEO_WINDOWS
+   POINT crs_client;
+#endif
+   input_video_window_t crs_window;
    bool crs_pos_valid     = false;
    winraw_input_t *wr     = (winraw_input_t*)data;
    bool cursor_for_all;
 
+   crs_window.window      = 0;
+   crs_window.generation  = 0;
    wr->focus              = winraw_focus;
+   wr->kb_focus           = false;
    /* The flag is the window's focus messages, and a video driver
     * restart can leave it saying unfocused while the window is in
     * front: the keyboard was then dead until the next Alt-Tab. When it
@@ -2040,9 +2137,18 @@ static void winraw_poll(void *data)
    if (!wr->focus)
    {
       HWND wnd            = (HWND)video_driver_window_get();
-      if (wnd && GetForegroundWindow() == wnd)
+      HWND front          = wnd ? win32_foreground_window() : NULL;
+      if (front && front == wnd)
          wr->focus        = true;
+#ifdef HAVE_VIDEO_WINDOWS
+      /* Keys and the mouse's buttons come in front of a screen's own
+       * window too */
+      else if (front && input_config_get_video_windows_enable())
+         wr->kb_focus     = win32_video_window_open(front);
+#endif
    }
+   if (wr->focus)
+      wr->kb_focus        = true;
 
    /* asked here for every report read below, and until the next poll */
    cursor_for_all = input_config_overlay_configured();
@@ -2105,7 +2211,7 @@ static void winraw_poll(void *data)
     * missed on exactly the Alt-Tab case that needs it and the
     * keys stay latched until focus returns. */
    {
-      bool taking       = wr->focus || wr->kb_background;
+      bool taking       = wr->kb_focus || wr->kb_background;
       if (!taking && wr->kb_taking)
          wr->kb_clear_pending = true;
       wr->kb_taking     = taking;
@@ -2155,21 +2261,38 @@ static void winraw_poll(void *data)
          if (!crs_pos_valid)
          {
             HWND wnd = (HWND)video_driver_window_get();
+            crs_window.window     = 0;
+            crs_window.generation = 0;
             if (!GetCursorPos(&crs_pos))
                RARCH_DBG("[WinRaw] GetCursorPos failed with error %lu.\n", GetLastError());
+#ifdef HAVE_VIDEO_WINDOWS
+            /* over a screen's own window, in that window */
+            else if (input_config_get_video_windows_enable()
+                  && (crs_window.window = win32_video_window_under(crs_pos,
+                        &crs_window.generation, &crs_client)))
+            {
+               crs_pos       = crs_client;
+               crs_pos_valid = true;
+            }
+#endif
             else if (!wnd || !ScreenToClient(wnd, &crs_pos))
                RARCH_DBG("[WinRaw] ScreenToClient failed with error %lu.\n", GetLastError());
             else
                crs_pos_valid = true;
          }
          if (crs_pos_valid)
-            g_mice[i].pos = VIDEO_POS_PACK(crs_pos.x, crs_pos.y);
+         {
+            g_mice[i].pos    = VIDEO_POS_PACK(crs_pos.x, crs_pos.y);
+            g_mice[i].window = crs_window;
+         }
       }
       else if (source == WINRAW_MOUSE_ABSOLUTE)
       {
          /* the report's word is the position's */
-         g_mice[i].pos = (uint32_t)retro_atomic_load_acquire_int(
+         g_mice[i].pos               = (uint32_t)retro_atomic_load_acquire_int(
                &g_mice[i].abs_pos);
+         g_mice[i].window.window     = 0;
+         g_mice[i].window.generation = 0;
       }
       else if (dx || dy)
       {
@@ -2186,14 +2309,18 @@ static void winraw_poll(void *data)
          else if (ny > wr->active_rect.bottom)
             ny = wr->active_rect.bottom;
 
-         g_mice[i].pos = VIDEO_POS_PACK(nx, ny);
+         g_mice[i].pos               = VIDEO_POS_PACK(nx, ny);
+         g_mice[i].window.window     = 0;
+         g_mice[i].window.generation = 0;
       }
 
       wr->mice[i].pos     = g_mice[i].pos;
+      wr->mice[i].window  = g_mice[i].window;
       wr->mice[i].dlt     = dlt;
       wr->mice[i].whl     = retro_atomic_exchange_int(&g_mice[i].whl, 0);
+      /* a screen's own window in front has the buttons too */
       wr->mice[i].flags   = (uint8_t)winraw_mouse_buttons_snapshot(
-            &g_mice[i].buttons, wr->focus);
+            &g_mice[i].buttons, wr->kb_focus);
    }
 
    winraw_publish_pointers(wr);
@@ -2235,8 +2362,8 @@ static void winraw_keys_down(void *data, unsigned port,
    unsigned i;
    winraw_input_t *wr = (winraw_input_t*)data;
    const uint8_t *own = winraw_port_keys(wr, port);
-   bool keys_ok       = wr->focus;
-   bool meta_ok       = wr->focus;
+   bool keys_ok       = wr->kb_focus;
+   bool meta_ok       = wr->kb_focus;
 
 #ifdef HAVE_MENU
    if (!keys_ok && wr->kb_background)
@@ -2275,7 +2402,7 @@ static int16_t winraw_input_state(
       const uint8_t *own    = winraw_port_keys(wr, port);
       /* In the background, keys play the game only: they work no
        * hotkey, and nothing while the menu is up. */
-      bool keys_ok          = wr->focus;
+      bool keys_ok          = wr->kb_focus;
       bool process_mouse    =
          (device == RETRO_DEVICE_JOYPAD)
          || (device == RETRO_DEVICE_MOUSE)
@@ -2327,11 +2454,131 @@ static int16_t winraw_input_state(
 }
 
 #if !defined(_XBOX)
+/* These are defined in later SDKs, thus ifdeffed. */
+#ifndef WM_POINTERUPDATE
+#define WM_POINTERUPDATE                0x0245
+#endif
+
+#ifndef WM_POINTERDOWN
+#define WM_POINTERDOWN                  0x0246
+#endif
+
+#ifndef WM_POINTERUP
+#define WM_POINTERUP                    0x0247
+#endif
+
+#ifndef WM_POINTERCAPTURECHANGED
+#define WM_POINTERCAPTURECHANGED        0x024C
+#endif
+
+#ifndef GET_POINTERID_WPARAM
+#define GET_POINTERID_WPARAM(wParam)   (LOWORD(wParam))
+#endif
+
+/* The window procedure's: a touch's position in client coordinates,
+ * of the main window or of screen window @window, which @generation
+ * still has */
+static int winraw_pointer_pos(LPARAM lpar, unsigned window,
+      unsigned generation, int was)
+{
+   POINT point;
+   point.x = GET_X_LPARAM(lpar);
+   point.y = GET_Y_LPARAM(lpar);
+#ifdef HAVE_VIDEO_WINDOWS
+   if (window)
+   {
+      POINT client;
+      /* its window gone: it stays where it was */
+      if (!win32_video_window_point(window, generation, point, &client))
+         return was;
+      return (int)VIDEO_POS_PACK(client.x, client.y);
+   }
+#endif
+   ScreenToClient((HWND)video_driver_window_get(), &point);
+   return (int)VIDEO_POS_PACK(point.x, point.y);
+}
+
+static struct winraw_pointer_slot *winraw_pointer_find(int pointer_id)
+{
+   unsigned i;
+   for (i = 0; i < WINRAW_MAX_POINTERS; i++)
+      if (retro_atomic_load_relaxed_int(&winraw_pointers[i].id_plus1)
+            == pointer_id + 1)
+         return &winraw_pointers[i];
+   return NULL;
+}
+
+static void winraw_pointer_down(int pointer_id, LPARAM lpar)
+{
+   unsigned i;
+   /* one still held never had its lift: lifted first */
+   struct winraw_pointer_slot *held = winraw_pointer_find(pointer_id);
+   if (held)
+      retro_atomic_store_release_int(&held->id_plus1, 0);
+   for (i = 0; i < WINRAW_MAX_POINTERS; i++)
+      if (!retro_atomic_load_relaxed_int(&winraw_pointers[i].id_plus1))
+      {
+         unsigned window     = 0;
+         unsigned generation = 0;
+#ifdef HAVE_VIDEO_WINDOWS
+         POINT screen, client;
+         screen.x = GET_X_LPARAM(lpar);
+         screen.y = GET_Y_LPARAM(lpar);
+         window   = win32_video_window_under(screen, &generation, &client);
+         retro_atomic_store_relaxed_int(&winraw_pointers[i].window,
+               (int)window);
+         retro_atomic_store_relaxed_int(&winraw_pointers[i].generation,
+               (int)generation);
+#endif
+         retro_atomic_store_relaxed_int(&winraw_pointers[i].pos,
+               winraw_pointer_pos(lpar, window, generation, 0));
+         retro_atomic_store_relaxed_int(&winraw_pointers[i].order,
+               retro_atomic_fetch_add_int(&winraw_pointer_order, 1));
+         retro_atomic_store_release_int(&winraw_pointers[i].id_plus1,
+               pointer_id + 1);
+         return;
+      }
+   /* more touches than slots: the rest are not followed */
+}
+
 bool winraw_handle_message(UINT msg,
       WPARAM wpar, LPARAM lpar)
 {
    switch (msg)
    {
+      case WM_POINTERDOWN:
+         winraw_pointer_down(GET_POINTERID_WPARAM(wpar), lpar);
+         return true;
+      case WM_POINTERUP:
+      /* its window gone or the touch taken from it: no lift comes */
+      case WM_POINTERCAPTURECHANGED:
+         {
+            struct winraw_pointer_slot *slot = winraw_pointer_find(
+                  GET_POINTERID_WPARAM(wpar));
+            if (slot)
+               retro_atomic_store_release_int(&slot->id_plus1, 0);
+         }
+         return true;
+      case WM_POINTERUPDATE:
+         {
+            struct winraw_pointer_slot *slot = winraw_pointer_find(
+                  GET_POINTERID_WPARAM(wpar));
+            if (slot)
+            {
+               unsigned window     = 0;
+               unsigned generation = 0;
+#ifdef HAVE_VIDEO_WINDOWS
+               window     = (unsigned)retro_atomic_load_relaxed_int(
+                     &slot->window);
+               generation = (unsigned)retro_atomic_load_relaxed_int(
+                     &slot->generation);
+#endif
+               retro_atomic_store_relaxed_int(&slot->pos,
+                     winraw_pointer_pos(lpar, window, generation,
+                        retro_atomic_load_relaxed_int(&slot->pos)));
+            }
+         }
+         return true;
       case WM_SETFOCUS:
          retro_atomic_store_release_int(&winraw_focus_flag, 1);
          break;
@@ -2378,6 +2625,8 @@ bool winraw_handle_message(UINT msg,
 static void winraw_free(void *data)
 {
    winraw_input_t *wr = (winraw_input_t*)data;
+
+   winraw_clear_pointers();
 
    if (wr->window)
    {

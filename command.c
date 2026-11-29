@@ -27,6 +27,7 @@
 #include <net/net_socket.h>
 #endif
 #include <lists/dir_list.h>
+#include <retro_dirent.h>
 #include <file/file_path.h>
 #include <streams/stdin_stream.h>
 #include <streams/file_stream.h>
@@ -47,6 +48,9 @@
 
 #ifdef HAVE_MENU
 #include "menu/menu_driver.h"
+#ifdef HAVE_CORE_SIGNATURES
+#include "core_trust_runtime.h"
+#endif
 #endif
 
 #ifdef HAVE_NETWORKING
@@ -54,6 +58,7 @@
 #endif
 
 #include "audio/audio_driver.h"
+#include "input/input_remapping.h"
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
 #include "gfx/video_shader_parse.h"
 #endif
@@ -68,7 +73,6 @@
 #include "content.h"
 #include "dynamic.h"
 #include "file_path_special.h"
-#include "list_special.h"
 #include "paths.h"
 #include "record/record_driver.h"
 #include "retroarch.h"
@@ -77,6 +81,9 @@
 #include "version.h"
 #include "version_git.h"
 #include "tasks/task_content.h"
+#ifdef HAVE_CORE_LOAD_CHECK
+#include "core_load_check.h"
+#endif
 #ifdef HAVE_TRANSLATE
 #include "accessibility.h"
 #endif
@@ -125,6 +132,16 @@ void command_reply_error(command_t *cmd, const char *name,
 
    cmd->error = true;
    cmd->replier(cmd, msg, _len);
+}
+
+/* Room for a reply of up to @len bytes: the interface's own where it
+ * lends it, so the reply is written where it is sent from (@lent set,
+ * nothing to free), else from the heap. */
+static char *command_reply_alloc(command_t *cmd, size_t len, bool *lent)
+{
+   char *s = cmd->reply_room ? cmd->reply_room(cmd, len) : NULL;
+   *lent   = s != NULL;
+   return s ? s : (char*)malloc(len);
 }
 
 #ifdef HAVE_COMMAND
@@ -282,7 +299,7 @@ static void network_command_reply(command_t *cmd,
 {
    command_network_t *netcmd = (command_network_t*)cmd->userptr;
    /* Respond (fire and forget since it's UDP) */
-   sendto(netcmd->net_fd, s, len, 0,
+   sendto(netcmd->net_fd, s, (int)len, 0,
       (struct sockaddr*)&netcmd->cmd_source, netcmd->cmd_source_len);
 }
 
@@ -310,7 +327,7 @@ static void network_command_reply_to(command_t *cmd, void *data,
 {
    command_network_t      *netcmd = (command_network_t*)cmd->userptr;
    command_network_dest_t *dest   = (command_network_dest_t*)data;
-   sendto(netcmd->net_fd, s, len, 0,
+   sendto(netcmd->net_fd, s, (int)len, 0,
       (struct sockaddr*)&dest->addr, dest->addr_len);
 }
 
@@ -807,12 +824,16 @@ static char *command_family_rename(const struct command_family *f,
 {
    size_t n    = strlen(f->name);
    size_t size = len + strlen(f->family) + strlen(f->word) + 3;
-   char  *s    = (char*)malloc(size);
+   bool   tail = len > n && !strncmp(msg, f->name, n)
+         && (msg[n] == ' ' || msg[n] == '\n' || msg[n] == ',');
+   char  *s;
    int    _len;
-   if (!s)
+   /* rows, which name nothing, are the tool's answer as they are */
+   if (!tail && !(len == n && !strncmp(msg, f->name, n)))
       return NULL;
-   if (     len > n && !strncmp(msg, f->name, n)
-         && (msg[n] == ' ' || msg[n] == '\n' || msg[n] == ','))
+   if (!(s = (char*)malloc(size)))
+      return NULL;
+   if (tail)
    {
       msg += n;
       len -= n;
@@ -822,14 +843,8 @@ static char *command_family_rename(const struct command_family *f,
          _len = snprintf(s, size, "%s %s%.*s", f->family, f->word,
                (int)len, msg);
    }
-   else if (len == n && !strncmp(msg, f->name, n))
-      _len = snprintf(s, size, "%s %s", f->family, f->word);
-   /* rows, which name nothing, are the tool's answer as they are */
    else
-   {
-      free(s);
-      return NULL;
-   }
+      _len = snprintf(s, size, "%s %s", f->family, f->word);
    if (_len <= 0 || (size_t)_len >= size)
    {
       free(s);
@@ -1331,6 +1346,9 @@ static struct
    bool               has_index;
    bool               has_from;
    bool               lost;
+#ifdef HAVE_CORE_SIGNATURES
+   bool               refused;
+#endif
    /* the list the index was given in: how deep, and its label */
    size_t             depth;
    char               list[64];
@@ -1450,16 +1468,16 @@ static char *command_menu_answer(bool has_from, unsigned from,
     * second a confirms - "Press again to quit" */
    if (menu_input_dialog_get_display_kb())
    {
-      char label[sizeof(menu_st->input_dialog_kb_label)];
-      strlcpy(label, menu_st->input_dialog_kb_label, sizeof(label));
+      char label[256];
+      strlcpy(label, input_driver_text_entry_label(), sizeof(label));
       command_menu_clean(label);
       _len += (size_t)snprintf(out + _len, size - _len, "KEYBOARD %s\n",
             label);
    }
-   else if (menu_st->driver_data && *menu_st->driver_data->menu_state_msg)
+   else if (menu_st->driver_data && *MENU_STATE_TEXT(menu_st->driver_data))
    {
       char msg[sizeof(menu_st->driver_data->menu_state_msg)];
-      strlcpy(msg, menu_st->driver_data->menu_state_msg, sizeof(msg));
+      strlcpy(msg, MENU_STATE_TEXT(menu_st->driver_data), sizeof(msg));
       command_menu_clean(msg);
       _len += (size_t)snprintf(out + _len, size - _len, "MESSAGE %s\n",
             msg);
@@ -1505,6 +1523,14 @@ unsigned command_menu_action(unsigned action)
    char               where[sizeof(command_menu_st.list)];
    if (!command_menu_st.pending || command_menu_st.frames < 2)
       return action;
+#ifdef HAVE_CORE_SIGNATURES
+   if (menu_core_warning_user_only())
+   {
+      command_menu_st.has_index = false;
+      command_menu_st.refused   = true;
+      return action;
+   }
+#endif
    /* a request is input, as a press is: no screensaver comes over it,
     * and one up takes the press that ends it */
    menu_st->input_last_time_us = menu_st->current_time_us;
@@ -1560,6 +1586,17 @@ void command_menu_iterated(void)
          && (menu_state_get_ptr()->flags & MENU_ST_FLAG_ALIVE))
       return;
    command_menu_st.pending = false;
+#ifdef HAVE_CORE_SIGNATURES
+   if (command_menu_st.refused)
+   {
+      command_menu_st.refused = false;
+      command_deferred_send(&command_menu_st.deferred,
+            "MENU ERROR only the user can answer this screen\n",
+            STRLEN_CONST("MENU ERROR only the user can answer this "
+               "screen\n"), true);
+      return;
+   }
+#endif
    if (command_menu_st.lost)
    {
       command_menu_st.lost = false;
@@ -1752,6 +1789,9 @@ bool command_menu(command_t *cmd, const char *arg)
    command_menu_st.depth     = command_menu_where(command_menu_st.list,
          sizeof(command_menu_st.list));
    command_menu_st.lost      = false;
+#ifdef HAVE_CORE_SIGNATURES
+   command_menu_st.refused   = false;
+#endif
    command_menu_st.frames    = 2;
    command_menu_st.pending   = true;
    command_deferred_take(&command_menu_st.deferred, cmd);
@@ -1917,13 +1957,13 @@ static bool udp_send_packet(const char *host, uint16_t port, const char *msg)
 
    do
    {
-      int fd = socket(tmp_info->ai_family,
+      int fd = (int)socket(tmp_info->ai_family,
          tmp_info->ai_socktype, tmp_info->ai_protocol);
 
       if (fd < 0)
          continue;
 
-      if (sendto(fd, msg, len, 0, tmp_info->ai_addr, tmp_info->ai_addrlen) ==
+      if (sendto(fd, msg, (int)len, 0, tmp_info->ai_addr, (socklen_t)tmp_info->ai_addrlen) ==
             (ssize_t)len)
          ret = true;
 
@@ -1996,9 +2036,14 @@ bool command_network_send(const char *cmd_)
 
    if (port_str && *port_str)
    {
-      unsigned long val = strtoul(port_str, NULL, 0);
-      if (val > 0 && val <= 0xFFFF)
-         port = (uint16_t)val;
+      char *end;
+      unsigned long val = strtoul(port_str, &end, 0);
+      if (*end || !val || val > 0xFFFF)
+      {
+         RARCH_ERR("[NetCMD] Invalid port \"%s\".\n", port_str);
+         return false;
+      }
+      port = (uint16_t)val;
    }
 
    RARCH_LOG("[NetCMD] %s: \"%s\" to %s:%hu.\n",
@@ -2123,18 +2168,28 @@ static bool command_state_slot(command_t *cmd, const char *arg, bool load)
 }
 
 /* The state STATE checkpoint keeps, in memory rather than a slot's
- * file, for STATE rollback; dropped when the content closes. */
+ * file, for STATE rollback; dropped when the content closes. The next
+ * one is serialized into @spare and the two swap once it is whole, so
+ * a checkpoint reuses the buffer of the one before last and a failed
+ * one leaves the last as it was. */
 static struct
 {
    void  *data;
+   void  *spare;
    size_t size;
+   size_t cap;       /* what @data holds */
+   size_t spare_cap; /* what @spare holds */
 } command_checkpoint;
 
 void command_checkpoint_clear(void)
 {
    free(command_checkpoint.data);
-   command_checkpoint.data = NULL;
-   command_checkpoint.size = 0;
+   free(command_checkpoint.spare);
+   command_checkpoint.data      = NULL;
+   command_checkpoint.spare     = NULL;
+   command_checkpoint.size      = 0;
+   command_checkpoint.cap       = 0;
+   command_checkpoint.spare_cap = 0;
 }
 
 /* Keeps the core's state as the checkpoint. Serializing re-enters the
@@ -2143,18 +2198,30 @@ static bool command_checkpoint_take(void)
 {
    retro_ctx_serialize_info_t info;
    size_t len = core_serialize_size();
-   void  *buf = len ? malloc(len) : NULL;
-   info.data_const = NULL;
-   info.data       = buf;
-   info.size       = len;
-   if (!buf || !core_serialize(&info))
-   {
-      free(buf);
+   void  *buf;
+   if (!len)
       return false;
+   if (command_checkpoint.spare_cap < len)
+   {
+      /* nothing in it is kept, so no realloc to copy it */
+      free(command_checkpoint.spare);
+      command_checkpoint.spare     = malloc(len);
+      command_checkpoint.spare_cap = command_checkpoint.spare ? len : 0;
+      if (!command_checkpoint.spare)
+         return false;
    }
-   free(command_checkpoint.data);
-   command_checkpoint.data = buf;
-   command_checkpoint.size = len;
+   info.data_const = NULL;
+   info.data       = command_checkpoint.spare;
+   info.size       = len;
+   if (!core_serialize(&info))
+      return false;
+   buf                          = command_checkpoint.data;
+   command_checkpoint.data      = command_checkpoint.spare;
+   command_checkpoint.spare     = buf;
+   command_checkpoint.size      = len;
+   len                          = command_checkpoint.cap;
+   command_checkpoint.cap       = command_checkpoint.spare_cap;
+   command_checkpoint.spare_cap = len;
    return true;
 }
 
@@ -3014,6 +3081,7 @@ bool command_get_option(command_t *cmd, const char *arg)
    bool   one;
    size_t cap;
    char  *reply;
+   bool   lent;
 
    while (arg && *arg == ' ')
       arg++;
@@ -3023,7 +3091,7 @@ bool command_get_option(command_t *cmd, const char *arg)
    cap = one ? NAME_MAX_LENGTH + PATH_MAX_LENGTH + 2
              : COMMAND_LIST_REPLY_MAX;
 
-   if (!(reply = (char*)malloc(cap + 1)))
+   if (!(reply = command_reply_alloc(cmd, cap + 1, &lent)))
    {
       command_reply_error(cmd, "GET_OPTION", "out of memory");
       return false;
@@ -3043,7 +3111,8 @@ bool command_get_option(command_t *cmd, const char *arg)
        * read as the whole of it, so say so instead. */
       if (n < 0 || (size_t)n >= cap - _len)
       {
-         free(reply);
+         if (!lent)
+            free(reply);
          command_reply_error(cmd, "GET_OPTION",
                "the options did not fit one reply, stopping at %s",
                option_map[i].str);
@@ -3054,14 +3123,16 @@ bool command_get_option(command_t *cmd, const char *arg)
 
    if (!found)
    {
-      free(reply);
+      if (!lent)
+         free(reply);
       command_reply_error(cmd, "GET_OPTION",
             "no such option %s; OPTION show lists them", arg);
       return false;
    }
 
    cmd->replier(cmd, reply, _len);
-   free(reply);
+   if (!lent)
+      free(reply);
    return true;
 }
 
@@ -3148,6 +3219,7 @@ bool command_get_log(command_t *cmd, const char *arg)
    size_t first, next, _len;
    unsigned since = 0;
    char  *reply;
+   bool   lent;
 
    while (arg && *arg == ' ')
       arg++;
@@ -3157,46 +3229,77 @@ bool command_get_log(command_t *cmd, const char *arg)
       return false;
    }
    verbosity_ring_arm();
-   if (!(reply = (char*)malloc(COMMAND_LIST_REPLY_MAX + 1)))
+   if (!(reply = command_reply_alloc(cmd, COMMAND_LIST_REPLY_MAX + 1,
+               &lent)))
    {
       command_reply_error(cmd, "GET_LOG", "out of memory");
       return false;
    }
-   /* room kept for the SKIPPED and NEXT lines */
-   _len = verbosity_ring_read(since, reply + 32, COMMAND_LIST_REPLY_MAX - 64,
+   /* room kept for the SKIPPED and NEXT lines; the lines move for
+    * SKIPPED only where some were gone, which is seldom */
+   _len = verbosity_ring_read(since, reply, COMMAND_LIST_REPLY_MAX - 64,
          &first, &next);
    if (first > since)
    {
-      int n = snprintf(reply, 32, "SKIPPED %u\n", (unsigned)(first - since));
-      memmove(reply + n, reply + 32, _len);
+      char skipped[32];
+      int  n = snprintf(skipped, sizeof(skipped), "SKIPPED %u\n",
+            (unsigned)(first - since));
+      memmove(reply + n, reply, _len);
+      memcpy(reply, skipped, (size_t)n);
       _len += (size_t)n;
    }
-   else
-      memmove(reply, reply + 32, _len);
    _len += (size_t)snprintf(reply + _len, 32, "NEXT %u\n", (unsigned)next);
    cmd->replier(cmd, reply, _len);
-   free(reply);
+   if (!lent)
+      free(reply);
    return true;
 }
 #endif
 
 /* Where a system address lands, defined with the memory commands. */
-static uint8_t *command_memory_get_pointer(
-      const rarch_system_info_t* sys_info,
+struct command_ram_block
+{
+   uint8_t *data;
+   size_t   start;
+   size_t   size;
+};
+
+/* What memory lookups read through: the system's map, or, for a core
+ * that maps none, the RAM it hands over, asked of the core once for a
+ * whole request or frame rather than at every address. */
+struct command_mem
+{
+   const rarch_system_info_t *sys;
+   struct command_ram_block   blocks[2];
+   bool                       asked;
+   bool                       any;
+};
+
+#define COMMAND_MEM_INIT(m) \
+   ((m)->sys = &runloop_state_get_ptr()->system, (m)->asked = false)
+
+static uint8_t *command_memory_get_pointer(struct command_mem *m,
       unsigned address, unsigned int* max_bytes,
       int for_write, char *s, size_t len);
 
 /* What RUN_UNTIL, a PRESS that waits after it and a STEPS list wait on:
  * the byte at @lo, or with @wide the value @hi * 256 + @lo, from two
- * bytes that need not be adjacent. */
+ * bytes that need not be adjacent. With @diff, that less the value at
+ * @sub_lo, or @sub_hi:@sub_lo: how far apart two things are, signed. */
 struct command_cond
 {
    unsigned hi;
    unsigned lo;
+   unsigned sub_hi;
+   unsigned sub_lo;
    unsigned mask;   /* "& <mask>": the bits compared; 0 for all */
-   unsigned want;
+   int      want;
    uint8_t  op;     /* enum cmd_until_op */
    bool     wide;
+   bool     sub_wide;
+   bool     diff;
+   /* a stop: fires only on a frame it holds after one it did not */
+   bool     edge;
 };
 
 /* "<address>[:<address>]" into @c, @end after it: 0, or 1 where the
@@ -3219,20 +3322,33 @@ static int command_cond_address(const char *s, struct command_cond *c,
    return 0;
 }
 
-static bool command_cond_read(const struct command_cond *c,
-      unsigned *out, char *why, size_t why_len)
+/* The byte at @lo, or with @wide the value @hi * 256 + @lo. */
+static bool command_cond_value(struct command_mem *m, unsigned hi,
+      unsigned lo, bool wide, unsigned *out, char *why, size_t why_len)
 {
    unsigned       avail = 0;
-   const rarch_system_info_t *sys = &runloop_state_get_ptr()->system;
-   const uint8_t *lo    = command_memory_get_pointer(sys, c->lo, &avail, 0,
+   const uint8_t *l     = command_memory_get_pointer(m, lo, &avail, 0,
          why, why_len);
-   const uint8_t *hi    = NULL;
-   if (!lo || (c->wide && !(hi = command_memory_get_pointer(sys, c->hi,
+   const uint8_t *h     = NULL;
+   if (!l || (wide && !(h = command_memory_get_pointer(m, hi,
                   &avail, 0, why, why_len))))
       return false;
-   *out = hi ? ((unsigned)*hi << 8) | *lo : *lo;
+   *out = h ? ((unsigned)*h << 8) | *l : *l;
+   return true;
+}
+
+static bool command_cond_read(struct command_mem *m,
+      const struct command_cond *c, int *out, char *why, size_t why_len)
+{
+   unsigned a = 0;
+   unsigned b = 0;
+   if (     !command_cond_value(m, c->hi, c->lo, c->wide, &a, why, why_len)
+         || (c->diff && !command_cond_value(m, c->sub_hi, c->sub_lo,
+               c->sub_wide, &b, why, why_len)))
+      return false;
    if (c->mask)
-      *out &= c->mask;
+      a &= c->mask;
+   *out = (int)a - (int)b;
    return true;
 }
 
@@ -3279,15 +3395,17 @@ static size_t command_watch_lines(char *s, size_t len)
    char      value[8];
    char      where[24];
    char      reason[128];
+   struct command_mem mem;
    size_t    _len = 0;
    unsigned  i;
+   COMMAND_MEM_INIT(&mem);
    for (i = 0; i < command_watch_count && _len + COMMAND_WATCH_LINE < len;
          i++)
    {
       const struct command_watch_entry *e = &command_watches[i];
-      unsigned now = 0;
-      if (command_cond_read(&e->where, &now, reason, sizeof(reason)))
-         snprintf(value, sizeof(value), "%u", now);
+      int now = 0;
+      if (command_cond_read(&mem, &e->where, &now, reason, sizeof(reason)))
+         snprintf(value, sizeof(value), "%d", now);
       else
          strlcpy(value, "none", sizeof(value));
       if (e->where.wide)
@@ -3332,15 +3450,17 @@ static bool command_cond_number(const char *s, char **end,
    return errno != ERANGE;
 }
 
-/* "<address>[:<address>] <condition> <value>", @end after the value;
- * false with what was wrong in @why. */
+/* "<address>[:<address>] [- <address>[:<address>]] <condition>
+ * <value>", @end after the value; false with what was wrong in @why. */
 static bool command_cond_parse(const char *s, struct command_cond *c,
       char **end, char *why, size_t why_len)
 {
    unsigned      i;
    unsigned long num;
+   unsigned long max;
    const char   *sp;
    int           bad;
+   bool          neg = false;
 
    memset(c, 0, sizeof(*c));
    if ((bad = command_cond_address(s, c, end)))
@@ -3353,6 +3473,32 @@ static bool command_cond_parse(const char *s, struct command_cond *c,
    }
    while (**end == ' ')
       (*end)++;
+   /* "485 - 47e": the second's value taken from the first's, signed,
+    * so how far an enemy is from the player is one condition */
+   if (**end == '-')
+   {
+      struct command_cond sub;
+      memset(&sub, 0, sizeof(sub));
+      if (command_cond_address(*end + 1, &sub, end))
+      {
+         strlcpy(why, "a hexadecimal address, or two as high:low, after "
+               "the \"-\"", why_len);
+         return false;
+      }
+      c->sub_hi   = sub.hi;
+      c->sub_lo   = sub.lo;
+      c->sub_wide = sub.wide;
+      c->diff     = true;
+      while (**end == ' ')
+         (*end)++;
+   }
+   max = (c->wide || c->sub_wide) ? 65535UL : 255UL;
+   if (**end == '&' && c->diff)
+   {
+      strlcpy(why, "a mask compares one address's bits, not a difference",
+            why_len);
+      return false;
+   }
    /* "& 0x40" or "& 64": only those bits, as a game keeps its flags */
    if (**end == '&')
    {
@@ -3391,17 +3537,29 @@ static bool command_cond_parse(const char *s, struct command_cond *c,
    }
    while (*sp == ' ')
       sp++;
-   /* "== 112" or "== 0x70", as a mask is given */
-   if (     !command_cond_number(sp, end, &num)
-         || num > (c->wide ? 65535UL : 255UL))
+   /* a difference may be below zero: "<= -16" */
+   if (c->diff && *sp == '-')
    {
-      strlcpy(why, c->wide
-            ? "a value from 0 to 65535 (0xFFFF), which is what two bytes hold"
-            : "a value from 0 to 255 (0xFF), which is what a byte holds",
-            why_len);
+      neg = true;
+      sp++;
+   }
+   /* "== 112" or "== 0x70", as a mask is given */
+   if (!command_cond_number(sp, end, &num) || num > max)
+   {
+      if (c->diff)
+         strlcpy(why, max > 255UL
+               ? "a value from -65535 to 65535, which is what two values "
+                 "of two bytes differ by"
+               : "a value from -255 to 255, which is what two bytes "
+                 "differ by", why_len);
+      else
+         strlcpy(why, c->wide
+               ? "a value from 0 to 65535 (0xFFFF), which is what two bytes hold"
+               : "a value from 0 to 255 (0xFF), which is what a byte holds",
+               why_len);
       return false;
    }
-   c->want = (unsigned)num;
+   c->want = neg ? -(int)num : (int)num;
    c->op   = (uint8_t)i;
    return true;
 }
@@ -3409,7 +3567,7 @@ static bool command_cond_parse(const char *s, struct command_cond *c,
 /* What @c's memory holds now, looked up afresh as WATCH's bytes are,
  * since a core may move its memory while the content runs; false where
  * nothing maps it, with the reason as line clients read it in @why. */
-static bool command_cond_met(const struct command_cond *c, unsigned now)
+static bool command_cond_met(const struct command_cond *c, int now)
 {
    switch (c->op)
    {
@@ -3431,8 +3589,10 @@ static bool command_cond_mapped(command_t *cmd, const char *name,
       const struct command_cond *c)
 {
    char     reason[128];
-   unsigned now = 0;
-   if (command_cond_read(c, &now, reason, sizeof(reason)))
+   struct command_mem mem;
+   int      now = 0;
+   COMMAND_MEM_INIT(&mem);
+   if (command_cond_read(&mem, c, &now, reason, sizeof(reason)))
       return true;
    command_reply_error(cmd, name, "%s", command_memory_why(reason));
    return false;
@@ -3499,12 +3659,15 @@ static struct
    unsigned            left;    /* frames left in a RUN or PRESS step */
    unsigned            budget;  /* frames left for the whole job */
    unsigned            ran;     /* frames run so far */
-   unsigned            value;   /* what the last condition read held */
+   int                 value;   /* what the last condition read held */
    unsigned            port;    /* the player whose buttons are held */
    uint16_t            held;    /* the buttons the job let go of, by bit */
    uint8_t             answer;  /* enum cmd_job_answer */
    unsigned            nstops;
    unsigned            stopped; /* which stop held, from 1 */
+   /* whether each stop held on the frame before: one that becomes
+    * fires only where it did not */
+   bool                stop_was[COMMAND_STOPS_MAX];
    /* a frame with the buttons let go between two presses of the same
     * one, so the game sees two taps rather than one long press */
    bool                gap;
@@ -3626,7 +3789,7 @@ static void command_run_frames_end(const char *how)
       case CMD_ANSWER_UNTIL:
          snprintf(first, sizeof(first), "%s %u\n", how,
                command_run_frames_st.ran);
-         snprintf(last, sizeof(last), "VALUE %u\n",
+         snprintf(last, sizeof(last), "VALUE %d\n",
                command_run_frames_st.value);
          command_run_frames_answer(first, last, false);
          break;
@@ -3756,6 +3919,9 @@ static void command_run_frames_hold(const struct command_step *s)
 static void command_run_frames_enter(bool safe)
 {
    char     why[128];
+   /* no frame runs here, so what the core hands over stays put */
+   struct command_mem mem;
+   COMMAND_MEM_INIT(&mem);
    while (command_run_frames_st.cur < command_run_frames_st.count)
    {
       struct command_step *s =
@@ -3771,8 +3937,14 @@ static void command_run_frames_enter(bool safe)
          }
          else
          {
+            int now = 0;
             command_run_frames_st.stops[s->idx - 1] = s->cond;
             command_run_frames_st.nstops            = s->idx;
+            /* what it holds as it takes over, so one already true when
+             * the list starts waits for it to stop holding first */
+            command_run_frames_st.stop_was[s->idx - 1] =
+                  command_cond_read(&mem, &s->cond, &now, why, sizeof(why))
+               && command_cond_met(&s->cond, now);
          }
          command_run_frames_st.cur++;
          continue;
@@ -3792,8 +3964,8 @@ static void command_run_frames_enter(bool safe)
       }
       if (s->kind == CMD_STEP_UNTIL)
       {
-         if (!command_cond_read(&s->cond, &command_run_frames_st.value,
-                  why, sizeof(why)))
+         if (!command_cond_read(&mem, &s->cond,
+                  &command_run_frames_st.value, why, sizeof(why)))
          {
             command_run_frames_cancel("nothing maps the address waited "
                   "on now");
@@ -3921,7 +4093,8 @@ void command_run_frames_between(void)
 void command_run_frames_tick(void)
 {
    char                 why[128];
-   unsigned             now = 0;
+   struct command_mem   mem;
+   int                  now = 0;
    unsigned             i;
    struct command_step *s;
 
@@ -3932,9 +4105,10 @@ void command_run_frames_tick(void)
    command_run_frames_st.ran++;
    if (command_run_frames_st.budget)
       command_run_frames_st.budget--;
+   COMMAND_MEM_INIT(&mem);
    for (i = 0; i < command_run_frames_st.nstops; i++)
    {
-      if (!command_cond_read(&command_run_frames_st.stops[i], &now, why,
+      if (!command_cond_read(&mem, &command_run_frames_st.stops[i], &now, why,
                sizeof(why)))
       {
          command_run_frames_cancel("nothing maps the stop address now");
@@ -3942,10 +4116,17 @@ void command_run_frames_tick(void)
       }
       if (command_cond_met(&command_run_frames_st.stops[i], now))
       {
-         command_run_frames_st.stopped = i + 1;
-         command_run_frames_end("STOPPED");
-         return;
+         bool was = command_run_frames_st.stop_was[i];
+         command_run_frames_st.stop_was[i] = true;
+         if (!command_run_frames_st.stops[i].edge || !was)
+         {
+            command_run_frames_st.stopped = i + 1;
+            command_run_frames_end("STOPPED");
+            return;
+         }
       }
+      else
+         command_run_frames_st.stop_was[i] = false;
    }
    s = &command_run_frames_st.steps[command_run_frames_st.cur];
    if (command_run_frames_st.gap)
@@ -3959,8 +4140,8 @@ void command_run_frames_tick(void)
       command_run_frames_enter(true);
    else if (s->kind == CMD_STEP_UNTIL)
    {
-      if (!command_cond_read(&s->cond, &command_run_frames_st.value, why,
-               sizeof(why)))
+      if (!command_cond_read(&mem, &s->cond, &command_run_frames_st.value,
+               why, sizeof(why)))
       {
          command_run_frames_cancel("nothing maps the address waited on "
                "now");
@@ -4278,22 +4459,26 @@ bool command_set_input(command_t *cmd, const char *arg)
  * With nothing, what is watched now. Each label and address watches the
  * byte there under that label, carried by RUN_FRAMES, PRESS and
  * RUN_UNTIL; a label and "off" stops watching it. Every pair is taken
- * or none is, so a refusal leaves the list as it was.
+ * or none is, so a refusal leaves the list as it was. The limit is on
+ * the list they leave, so an off later in the request makes room.
  *
  * Answers with the list either way, so a client sees what it has. */
 bool command_watch(command_t *cmd, const char *arg)
 {
-   struct command_watch_entry next[COMMAND_WATCH_MAX];
+   /* room past the limit for those an off further on takes back out */
+   struct command_watch_entry next[2 * COMMAND_WATCH_MAX];
    char      reply[64 + COMMAND_WATCH_MAX * COMMAND_WATCH_LINE];
    char      label[sizeof(next[0].label)];
    char      reason[128];
+   struct command_mem mem;
    size_t    _len  = 0;
    size_t    n;
    unsigned  count = command_watch_count;
    unsigned  i;
    const char *sp;
 
-   memcpy(next, command_watches, sizeof(next));
+   COMMAND_MEM_INIT(&mem);
+   memcpy(next, command_watches, sizeof(command_watches));
    while (arg && *arg)
    {
       while (*arg == ' ')
@@ -4340,7 +4525,7 @@ bool command_watch(command_t *cmd, const char *arg)
       else
       {
          struct command_cond where;
-         unsigned  now = 0;
+         int       now = 0;
          char     *end = NULL;
          memset(&where, 0, sizeof(where));
          /* high:low, two bytes as one value, as conditions take them */
@@ -4352,7 +4537,7 @@ bool command_watch(command_t *cmd, const char *arg)
             return false;
          }
          /* only a label that is not watched yet needs room */
-         if (i == count && count >= COMMAND_WATCH_MAX)
+         if (i == count && count >= ARRAY_SIZE(next))
          {
             command_reply_error(cmd, "WATCH", "at most %u bytes watched "
                   "at once", (unsigned)COMMAND_WATCH_MAX);
@@ -4360,7 +4545,7 @@ bool command_watch(command_t *cmd, const char *arg)
          }
          /* found now, as RUN_UNTIL finds the byte it waits on, so an
           * address nothing maps is refused rather than read later */
-         if (!command_cond_read(&where, &now, reason, sizeof(reason)))
+         if (!command_cond_read(&mem, &where, &now, reason, sizeof(reason)))
          {
             command_reply_error(cmd, "WATCH", "%s: %s", label,
                   command_memory_why(reason));
@@ -4372,7 +4557,13 @@ bool command_watch(command_t *cmd, const char *arg)
          strlcpy(next[i].label, label, sizeof(next[i].label));
       }
    }
-   memcpy(command_watches, next, sizeof(next));
+   if (count > COMMAND_WATCH_MAX)
+   {
+      command_reply_error(cmd, "WATCH", "at most %u bytes watched "
+            "at once", (unsigned)COMMAND_WATCH_MAX);
+      return false;
+   }
+   memcpy(command_watches, next, sizeof(command_watches));
    command_watch_count = count;
 
    _len = command_watch_lines(reply, sizeof(reply));
@@ -4382,11 +4573,12 @@ bool command_watch(command_t *cmd, const char *arg)
    return true;
 }
 
-/* RUN_UNTIL <address> <condition> <value> [max frames]
+/* RUN_UNTIL <address> [- <address>] <condition> <value> [max frames]
  *
  * Runs the content until the byte at a system address meets what was
  * asked, then answers with how many frames that took and the value it
- * found. Where a client would otherwise run a few frames, read the
+ * found. With "- <address>" it is that byte less the other, signed:
+ * how far apart two things are. Where a client would otherwise run a few frames, read the
  * byte, and go round again - which is where a field run spent most of
  * its calls - this is one request.
  *
@@ -4598,7 +4790,9 @@ static void command_steps_report(command_t *cmd, long idle,
  * <player> <controls> <frames>" and "until <condition>", in order, then
  * answers with how it ended and what WATCH watches. A "stop
  * <condition>" entry ends the list after any frame where it holds, so a
- * death does not play out the rest, and "checkpoint" keeps the state
+ * death does not play out the rest; "stop becomes <condition>" only
+ * after one where it starts to, so one already true does not end the
+ * list at its first frame. "checkpoint" keeps the state
  * STATE rollback returns to. The whole list runs no longer than a wait
  * does; past that it answers WAITING and the step it was on, and the
  * next request carries on from there.
@@ -4656,9 +4850,10 @@ bool command_steps(command_t *cmd, const char *arg)
    for (entry = list; entry; entry = next)
    {
       struct command_step *s;
-      struct command_cond *c   = NULL;
-      char                *end = NULL;
+      struct command_cond *c    = NULL;
+      char                *end  = NULL;
       size_t               n;
+      bool                 edge = false;
       if ((next = strchr(entry, ';')))
          *next++ = '\0';
       while (*entry == ' ')
@@ -4680,6 +4875,17 @@ bool command_steps(command_t *cmd, const char *arg)
          }
          c      = &stops[nstops++];
          entry += 5;
+         while (*entry == ' ')
+            entry++;
+         /* "stop becomes <condition>": only once it starts to hold, so
+          * one true as the list starts does not end it at once */
+         if (!strncmp(entry, "becomes ", 8))
+         {
+            entry += 8;
+            edge   = true;
+            while (*entry == ' ')
+               entry++;
+         }
       }
       else if (count >= COMMAND_STEPS_MAX)
       {
@@ -4779,6 +4985,7 @@ bool command_steps(command_t *cmd, const char *arg)
             command_reply_error(cmd, "STEPS", "%s", why);
             return false;
          }
+         c->edge = edge;
          while (*end == ' ')
             end++;
          if (*end)
@@ -4979,13 +5186,15 @@ bool command_get_core_option(command_t *cmd, const char *arg)
    size_t _len                = 0;
    size_t i;
    char  *reply;
+   bool   lent;
 
    while (arg && *arg == ' ')
       arg++;
    if (!command_core_option_find(cmd, "GET_CORE_OPTION",
             arg && *arg ? arg : NULL, &opt, &idx))
       return false;
-   if (!(reply = (char*)malloc(COMMAND_LIST_REPLY_MAX + 1)))
+   if (!(reply = command_reply_alloc(cmd, COMMAND_LIST_REPLY_MAX + 1,
+               &lent)))
    {
       command_reply_error(cmd, "GET_CORE_OPTION", "out of memory");
       return false;
@@ -4997,7 +5206,8 @@ bool command_get_core_option(command_t *cmd, const char *arg)
             COMMAND_LIST_REPLY_MAX + 1 - _len, arg && *arg);
       if (!n)
       {
-         free(reply);
+         if (!lent)
+            free(reply);
          command_reply_error(cmd, "GET_CORE_OPTION",
                "the options did not fit one reply, stopping at %s",
                opt->opts[i].key);
@@ -5009,7 +5219,8 @@ bool command_get_core_option(command_t *cmd, const char *arg)
    }
 
    cmd->replier(cmd, reply, _len);
-   free(reply);
+   if (!lent)
+      free(reply);
    return true;
 }
 
@@ -5108,12 +5319,17 @@ bool command_list_cores(command_t *cmd, const char *arg)
    size_t             count = 0;
    size_t i, len = 0;
    char  *reply;
+   bool   lent;
 
    while (arg && *arg == ' ')
       arg++;
 
-   if (!(reply = (char*)malloc(COMMAND_LIST_REPLY_MAX + 64)))
+   if (!(reply = command_reply_alloc(cmd, COMMAND_LIST_REPLY_MAX + 64,
+               &lent)))
+   {
+      command_reply_error(cmd, "LIST_CORES", "out of memory");
       return false;
+   }
    reply[0] = '\0';
    if (core_info_get_list(&list) && list)
    {
@@ -5143,7 +5359,8 @@ bool command_list_cores(command_t *cmd, const char *arg)
    if (!len)
       len = strlcpy(reply, "LIST_CORES none\n", COMMAND_LIST_REPLY_MAX);
    cmd->replier(cmd, reply, len);
-   free(reply);
+   if (!lent)
+      free(reply);
    return true;
 }
 
@@ -5488,6 +5705,11 @@ static bool command_core_at(command_t *cmd, const char *name,
    }
    if (!libretro_get_system_info(path, &info, NULL))
    {
+#ifdef HAVE_CORE_LOAD_CHECK
+      /* A core its check holds back: the load after this parks it */
+      if (core_load_check_refused(path))
+         return true;
+#endif
       command_reply_error(cmd, name, "%s is not a libretro core", path);
       return false;
    }
@@ -5516,11 +5738,22 @@ bool command_load_core(command_t *cmd, const char* arg)
 #else
    strlcpy(path, arg, sizeof(path));
 #endif
+#ifdef HAVE_CORE_LOAD_CHECK
+   if (task_content_warning_waits(path))
+   {
+      command_reply_error(cmd, "LOAD_CORE", "could not load %s", path);
+      return false;
+   }
+#endif
    if (!command_core_at(cmd, "LOAD_CORE", path))
       return false;
    if (!task_push_load_new_core(path, NULL,
             &content_info, CORE_TYPE_PLAIN, NULL, NULL))
    {
+#ifdef HAVE_CORE_LOAD_CHECK
+      if (task_content_park_core_load(path))
+         return true;
+#endif
       command_reply_error(cmd, "LOAD_CORE", "could not load %s", path);
       return false;
    }
@@ -5537,7 +5770,14 @@ bool command_start_core(command_t *cmd, const char* arg)
 {
    content_ctx_info_t content_info = {0};
 
-   path_clear(RARCH_PATH_BASENAME);
+#ifdef HAVE_CORE_LOAD_CHECK
+   if (task_content_warning_waits(path_get(RARCH_PATH_CORE)))
+   {
+      command_reply_error(cmd, "START_CORE", "could not start %s",
+            path_get(RARCH_PATH_CORE));
+      return false;
+   }
+#endif
 
    if (!task_push_start_current_core(&content_info))
       return false;
@@ -5621,6 +5861,17 @@ bool command_load_content(command_t *cmd, const char* arg)
             content_path);
       goto end;
    }
+
+#ifdef HAVE_CORE_LOAD_CHECK
+   /* Before the core's probe, which would put it through the load
+    * check while the Security Warning waits */
+   if (task_content_warning_waits(content_path))
+   {
+      command_reply_error(cmd, "LOAD_CONTENT", "could not load %s",
+            content_path);
+      goto end;
+   }
+#endif
 
    /* A playlist entry with no core of its own carries DETECT, so take
     * that, and nothing at all, as a request for a core that supports
@@ -5834,13 +6085,6 @@ static const rarch_memory_descriptor_t* command_memory_get_descriptor(const rarc
  * the SNES, the addresses RetroAchievements' notes give. Fills @blocks
  * (data, start, size) for the system and the save block, a NULL data
  * where the core has none; false where it has neither. */
-struct command_ram_block
-{
-   uint8_t *data;
-   size_t   start;
-   size_t   size;
-};
-
 static bool command_memory_core_blocks(struct command_ram_block blocks[2])
 {
    runloop_state_t        *runloop_st = runloop_state_get_ptr();
@@ -5868,16 +6112,20 @@ static bool command_memory_core_blocks(struct command_ram_block blocks[2])
    return blocks[0].data || blocks[1].data;
 }
 
-static uint8_t *command_memory_get_pointer(
-      const rarch_system_info_t* sys_info,
+static uint8_t *command_memory_get_pointer(struct command_mem *m,
       unsigned address, unsigned int* max_bytes,
       int for_write, char *s, size_t len)
 {
+   const rarch_system_info_t *sys_info = m->sys;
    if (!sys_info || sys_info->mmaps.num_descriptors == 0)
    {
-      struct command_ram_block blocks[2];
-      unsigned                 n;
-      bool                     any = command_memory_core_blocks(blocks);
+      const struct command_ram_block *blocks = m->blocks;
+      unsigned                        n;
+      if (!m->asked)
+      {
+         m->any   = command_memory_core_blocks(m->blocks);
+         m->asked = true;
+      }
       for (n = 0; n < 2; n++)
          if (     blocks[n].data && address >= blocks[n].start
                && address < blocks[n].start + blocks[n].size)
@@ -5886,7 +6134,7 @@ static uint8_t *command_memory_get_pointer(
                   - address);
             return blocks[n].data + (address - blocks[n].start);
          }
-      if (any)
+      if (m->any)
          strlcpy_lit(s, " -1 no descriptor for address\n", len);
       else
          strlcpy_lit(s, " -1 no memory map defined\n", len);
@@ -5939,11 +6187,13 @@ bool command_get_memory_map(command_t *cmd, const char *arg)
    unsigned i;
    size_t _len                     = 0;
    char *reply;
+   bool lent;
    runloop_state_t *runloop_st     = runloop_state_get_ptr();
    const rarch_memory_map_t *mmap  = runloop_st ? &runloop_st->system.mmaps
                                                 : NULL;
 
-   if (!(reply = (char*)malloc(COMMAND_LIST_REPLY_MAX + 1)))
+   if (!(reply = command_reply_alloc(cmd, COMMAND_LIST_REPLY_MAX + 1,
+               &lent)))
    {
       command_reply_error(cmd, "GET_MEMORY_MAP", "out of memory");
       return false;
@@ -5968,13 +6218,15 @@ bool command_get_memory_map(command_t *cmd, const char *arg)
       }
       if (!_len)
       {
-         free(reply);
+         if (!lent)
+            free(reply);
          command_reply_error(cmd, "GET_MEMORY_MAP",
                "the running core has no memory map, and hands over no RAM");
          return false;
       }
       cmd->replier(cmd, reply, _len);
-      free(reply);
+      if (!lent)
+         free(reply);
       return true;
    }
 
@@ -6000,7 +6252,8 @@ bool command_get_memory_map(command_t *cmd, const char *arg)
             d->addrspace ? d->addrspace : "");
       if (n < 0 || (size_t)n >= COMMAND_LIST_REPLY_MAX + 1 - _len)
       {
-         free(reply);
+         if (!lent)
+            free(reply);
          command_reply_error(cmd, "GET_MEMORY_MAP",
                "the map did not fit one reply, stopping at region %u", i);
          return false;
@@ -6009,7 +6262,8 @@ bool command_get_memory_map(command_t *cmd, const char *arg)
    }
 
    cmd->replier(cmd, reply, _len);
-   free(reply);
+   if (!lent)
+      free(reply);
    return true;
 }
 
@@ -6085,88 +6339,133 @@ bool command_get_status(command_t *cmd, const char* arg)
    return true;
 }
 
+/* READ_CORE_MEMORY <address> <bytes> [<address> <bytes>]...
+ *
+ * Each range a line of its own, in the order asked, so the arrays a
+ * step needs - positions, health - are one request rather than one
+ * apiece. Where nothing maps one, that line alone is the answer. */
+#define COMMAND_READ_RANGES_MAX 16
+
 bool command_read_memory(command_t *cmd, const char *arg)
 {
    char* reply                        = NULL;
    char* reply_at                     = NULL;
    const uint8_t* data                = NULL;
+   unsigned int addrs[COMMAND_READ_RANGES_MAX];
+   unsigned int counts[COMMAND_READ_RANGES_MAX];
+   unsigned int nranges               = 0;
+   unsigned int total                 = 0;
+   unsigned int r;
    unsigned int nbytes                = 0;
    unsigned int alloc_size            = 0;
    unsigned int address               = -1;
    size_t _len                        = 0;
    unsigned int max_bytes             = 0;
-   runloop_state_t *runloop_st        = runloop_state_get_ptr();
-   const rarch_system_info_t* sys_info= &runloop_st->system;
+   bool lent;
+   struct command_mem mem;
 
+   COMMAND_MEM_INIT(&mem);
+   while (arg && *arg)
    {
       char *end       = NULL;
       unsigned long num;
+      if (nranges >= COMMAND_READ_RANGES_MAX)
+      {
+         command_reply_error(cmd, "READ_CORE_MEMORY",
+               "at most %u ranges", (unsigned)COMMAND_READ_RANGES_MAX);
+         return false;
+      }
       if (!command_parse_address(arg, &address, &end) || *end != ' ')
       {
          command_reply_error(cmd, "READ_CORE_MEMORY",
                "a hexadecimal address, a space and a byte count");
          return false;
       }
-      num             = strtoul(end + 1, NULL, 10);
+      num             = strtoul(end + 1, &end, 10);
       nbytes          = num <= COMMAND_READ_NBYTES_MAX ? (unsigned)num : 0;
-      if (nbytes == 0)
+      if (nbytes == 0 || total + nbytes > COMMAND_READ_NBYTES_MAX)
       {
-         command_reply_error(cmd, "READ_CORE_MEMORY",
-               "a byte count from 1 to %u", COMMAND_READ_NBYTES_MAX);
+         command_reply_error(cmd, "READ_CORE_MEMORY", nranges
+               ? "byte counts from 1, %u in all"
+               : "a byte count from 1 to %u", COMMAND_READ_NBYTES_MAX);
          return false;
       }
+      addrs[nranges]  = address;
+      counts[nranges] = nbytes;
+      nranges++;
+      total          += nbytes;
+      /* another address and count, or the end of the line */
+      for (arg = end; *arg && (unsigned char)*arg <= ' '; arg++)
+         ;
+   }
+   if (!nranges)
+   {
+      command_reply_error(cmd, "READ_CORE_MEMORY",
+            "a hexadecimal address, a space and a byte count");
+      return false;
    }
 
    /* Ensure large enough to return all requested bytes or an error message */
-   alloc_size = 96 + nbytes * 3;
-   reply      = (char*)malloc(alloc_size);
-   
+   alloc_size = 96 * nranges + total * 3;
+   reply      = command_reply_alloc(cmd, alloc_size, &lent);
+
    if (!reply)
    {
       command_reply_error(cmd, "READ_CORE_MEMORY", "out of memory");
       return false;
    }
-   
-   reply_at   = reply + snprintf(reply, alloc_size - 1, "READ_CORE_MEMORY %x", address);
 
-   if ((data = command_memory_get_pointer(
-               sys_info, address, &max_bytes,
-               0, reply_at, alloc_size - strlen(reply))))
+   for (r = 0; r < nranges; r++)
    {
-      char         why[128];
-      char        *end  = reply_at;
-      unsigned int read = 0;
-      /* on into the region that follows, as a core that splits its RAM
-       * maps it; where nothing maps the rest, how much was read */
-      while (data)
+      char *line = reply + _len;
+      address    = addrs[r];
+      nbytes     = counts[r];
+      reply_at   = line + snprintf(line, alloc_size - _len - 1,
+            "READ_CORE_MEMORY %x", address);
+
+      if ((data = command_memory_get_pointer(
+                  &mem, address, &max_bytes,
+                  0, reply_at, alloc_size - (size_t)(reply_at - reply))))
       {
-         unsigned int n = nbytes - read < max_bytes
-            ? nbytes - read : max_bytes;
-         if (!n)
-            break;
-         end   = command_hex_bytes(end, data, n);
-         read += n;
-         if (read >= nbytes)
-            break;
-         data  = command_memory_get_pointer(sys_info, address + read,
-               &max_bytes, 0, why, sizeof(why));
+         char         why[128];
+         char        *end  = reply_at;
+         unsigned int read = 0;
+         /* on into the region that follows, as a core that splits its RAM
+          * maps it; where nothing maps the rest, how much was read */
+         while (data)
+         {
+            unsigned int n = nbytes - read < max_bytes
+               ? nbytes - read : max_bytes;
+            if (!n)
+               break;
+            end   = command_hex_bytes(end, data, n);
+            read += n;
+            if (read >= nbytes)
+               break;
+            data  = command_memory_get_pointer(&mem, address + read,
+                  &max_bytes, 0, why, sizeof(why));
+         }
+         *end++               = '\n';
+         if (read < nbytes)
+            end += snprintf(end, alloc_size - (size_t)(end - reply),
+                  "TRUNCATED %u\n", read);
+         _len                 = (size_t)(end - reply);
       }
-      *end++               = '\n';
-      if (read < nbytes)
-         end += snprintf(end, alloc_size - (size_t)(end - reply),
-               "TRUNCATED %u\n", read);
-      _len                 = (size_t)(end - reply);
-   }
-   else
-   {
-      /* command_memory_get_pointer() has put the reason in the reply,
-       * in the form line clients have always read */
-      _len                 = strlen(reply);
-      cmd->error           = true;
+      else
+      {
+         /* command_memory_get_pointer() has put the reason in the reply,
+          * in the form line clients have always read: this range's line
+          * alone */
+         _len                 = strlen(line);
+         memmove(reply, line, _len + 1);
+         cmd->error           = true;
+         break;
+      }
    }
 
    cmd->replier(cmd, reply, _len);
-   free(reply);
+   if (!lent)
+      free(reply);
    return !cmd->error;
 }
 
@@ -6176,11 +6475,9 @@ bool command_write_memory(command_t *cmd, const char *arg)
    unsigned int max_bytes       = 0;
    char reply[128]              = "";
    char *end                    = NULL;
-   runloop_state_t *runloop_st  = runloop_state_get_ptr();
-   const rarch_system_info_t
-      *sys_info                 = &runloop_st->system;
    char *reply_at;
    uint8_t *data;
+   struct command_mem mem;
 
    if (     !command_parse_address(arg, &address, &end)
          || !command_bytes_valid(end))
@@ -6190,8 +6487,9 @@ bool command_write_memory(command_t *cmd, const char *arg)
       return false;
    }
    arg      = end;
+   COMMAND_MEM_INIT(&mem);
    reply_at = reply + snprintf(reply, sizeof(reply) - 1, "WRITE_CORE_MEMORY %x", address);
-   data     = command_memory_get_pointer(sys_info, address, &max_bytes, 1,
+   data     = command_memory_get_pointer(&mem, address, &max_bytes, 1,
          reply_at, sizeof(reply) - strlen(reply) - 1);
 
    if (data)
@@ -6313,7 +6611,7 @@ void command_event_init_controllers(rarch_system_info_t *sys_info,
          if (i >= MAX_USERS)
             break;
 
-         if (port == settings->uints.input_remap_ports[i])
+         if (port == input_remapping_user_port((unsigned)i))
          {
             device = input_config_get_device(port);
             break;
@@ -6483,6 +6781,7 @@ size_t command_event_save_auto_state(void)
 void command_event_init_cheats(
       bool apply_cheats_after_load,
       const char *path_cheat_db,
+      const char *path_cheat_user,
       void *bsv_movie_data)
 {
 #ifdef HAVE_NETWORKING
@@ -6499,7 +6798,7 @@ void command_event_init_cheats(
       return;
 
    cheat_manager_alloc_if_empty();
-   cheat_manager_load_game_specific_cheats(path_cheat_db);
+   cheat_manager_load_game_specific_cheats(path_cheat_db, path_cheat_user);
 
    if (apply_cheats_after_load)
       cheat_manager_apply_cheats(
@@ -6619,203 +6918,170 @@ bool command_event_load_auto_state(void)
    return ret;
 }
 
-/**
- * Scans existing states to determine which one should be loaded
- * and which one can be deleted, using savestate wraparound if
- * enabled.
- *
- * @param settings The usual RetroArch settings ptr.
- * @param last_index Return value for load slot.
- * @param @s Return value for file name that should be removed.
- */
+/* A canonical slot suffix: digits without a leading zero.  Slot 0 is
+ * no suffix at all for states, and "0" for replays (@zero_suffix). */
+static bool command_slot_index(const char *suffix, bool zero_suffix,
+      unsigned *index)
+{
+   unsigned long value;
+   char *end;
+   *index = 0;
+   if (!*suffix)
+      return !zero_suffix;
+   if (zero_suffix && suffix[0] == '0' && !suffix[1])
+      return true;
+   if (*suffix < '1' || *suffix > '9')
+      return false;
+   errno = 0;
+   value = strtoul(suffix, &end, 10);
+   if (errno == ERANGE || *end || value > INT_MAX)
+      return false;
+   *index = (unsigned)value;
+   return true;
+}
+
+#define COMMAND_STATE_SLOT_WORDS 32
+
+/* Restores an existing slot and optionally finds one excess state to
+ * prune.  @name_savestate's first @name_len characters are the state
+ * name (the rest, if any, a slot suffix).  The folder is read entry
+ * by entry and only matching slots are kept, as bits of the
+ * 0..@savestate_max_keep range.  With @savestate_max_keep 0, the
+ * index found is the highest slot present. */
 static void command_scan_states(
-      bool show_hidden_files,
+      const char *name_savestate, size_t name_len,
+      bool zero_suffix, bool show_hidden_files,
       unsigned savestate_max_keep,
       int curr_state_slot,
-      unsigned *last_index, char *s)
+      unsigned *last_index, char *s, size_t len)
 {
-   /* Base name of 128 may be too short for some (<<1%) of the
-      tosec-based file names, but in practice truncating will not
-      lead to mismatch */
-   char state_base[128];
    char state_dir[DIR_MAX_LENGTH];
-   runloop_state_t *runloop_st        = runloop_state_get_ptr();
-   const char *name_savestate         = runloop_st->name.savestate;
+   uint32_t bits_local[COMMAND_STATE_SLOT_WORDS];
+   uint32_t *bits         = NULL;
+   const char *state_base;
+   size_t base_len;
+   size_t words           = 0;
+   unsigned max_idx       = 0;
+   unsigned loa_idx       = 0;
+   unsigned first_idx     = UINT_MAX;
+   unsigned last_idx      = 0;
+   unsigned gap_idx       = 0;
+   unsigned del_idx       = UINT_MAX;
+   unsigned i;
+   struct RDIR *dir;
+   size_t cnt             = 0;
+   size_t cnt_in_range    = 0;
 
-   unsigned max_idx                   = 0;
-   unsigned loa_idx                   = 0;
-   unsigned gap_idx                   = UINT_MAX;
-   unsigned del_idx                   = UINT_MAX;
-   retro_bits_512_t slot_mapping_low  = {{0}};
-   retro_bits_512_t slot_mapping_high = {{0}};
-
-   struct string_list *dir_list       = NULL;
-   const char *savefile_root          = NULL;
-   size_t savefile_root_length        = 0;
-
-   size_t i, cnt                      = 0;
-   size_t cnt_in_range                = 0;
-
-   fill_pathname_basedir(state_dir, name_savestate,
-         sizeof(state_dir));
-
-   if (!(dir_list = dir_list_new_special(state_dir,
-               DIR_LIST_PLAIN, NULL, show_hidden_files)))
+   if (!name_savestate || !name_len)
       return;
+   state_base = name_savestate + name_len;
+   while (     state_base > name_savestate
+         && state_base[-1] != '/' && state_base[-1] != '\\')
+      state_base--;
+   base_len = name_savestate + name_len - state_base;
+   fill_pathname_basedir(state_dir, name_savestate, sizeof(state_dir));
+   if (!(dir = retro_opendir_include_hidden(state_dir, show_hidden_files)))
+      return;
+   if (retro_dirent_error(dir))
+   {
+      retro_closedir(dir);
+      return;
+   }
 
-   fill_pathname_base(state_base, name_savestate, sizeof(state_base));
+   if (savestate_max_keep)
+   {
+      words = savestate_max_keep / 32 + 1;
+      if (words <= COMMAND_STATE_SLOT_WORDS)
+         bits = bits_local;
+      else if (!(bits = (uint32_t*)malloc(words * sizeof(*bits))))
+      {
+         retro_closedir(dir);
+         return;
+      }
+      memset(bits, 0, words * sizeof(*bits));
+   }
 
-   for (i = 0; i < dir_list->size; i++)
+   while (retro_readdir(dir))
    {
       unsigned idx;
-      size_t _len;
-      char elem_base[128];
-      const char *ext      = NULL;
-      const char *end      = NULL;
-      const char *dir_elem = dir_list->elems[i].data;
-
-      if (!dir_elem || !*dir_elem)
+      const char *name = retro_dirent_get_name(dir);
+      if (     !name
+            || (!show_hidden_files && (*name == '.' || *name == '$'))
+            || strncmp(name, state_base, base_len)
+            || !command_slot_index(name + base_len, zero_suffix, &idx)
+            || retro_dirent_is_dir(dir, NULL))
          continue;
-
-      _len = strlen(dir_elem);
-      fill_pathname_base(elem_base, dir_elem, sizeof(elem_base));
-
-      /* Only consider files with a '.state' extension
-       * > i.e. Ignore '.state.auto', '.state.bak', etc. */
-      ext = path_get_extension(elem_base);
-      if (    (!ext || !*ext)
-          || !string_starts_with_size(ext, "state", STRLEN_CONST("state")))
-         continue;
-
-      /* Check whether this file is associated with
-       * the current content */
-      if (!string_starts_with(elem_base, state_base))
-         continue;
-
-      /* This looks like a valid savestate */
-      /* Save filename root and length (once) */
-      if (savefile_root_length == 0)
-      {
-         savefile_root        = dir_elem;
-         savefile_root_length = _len;
-      }
-
-      /* Decode the savestate index */
-      end = dir_elem + _len;
-      while ((end > dir_elem) && ISDIGIT((int)end[-1]))
-      {
-         end--;
-         if (savefile_root == dir_elem)
-            savefile_root_length--;
-      }
-      idx = string_to_unsigned(end);
-
-      /* Simple administration: max, total. */
       if (idx > max_idx)
          max_idx = idx;
       cnt++;
       if (idx <= savestate_max_keep)
+      {
          cnt_in_range++;
-
-      /* Maintain a 2x512 bit map of occupied save states */
-      if (idx < 512)
-         BIT512_SET(slot_mapping_low,idx);
-      else if (idx < 1024)
-         BIT512_SET(slot_mapping_high, idx - 512);
-   }
-
-   /* Next loop on the bitmap, since the file system may have presented the files in any order above */
-   for (i = 0; i <= savestate_max_keep; i++)
-   {
-      /* Unoccupied save slots */
-      if (   (i < 512 && !BIT512_GET(slot_mapping_low,  i))
-          || (i > 511 && !BIT512_GET(slot_mapping_high, i-512)))
-      {
-         /* Gap index: lowest free slot in the wraparound range */
-         if (gap_idx == UINT_MAX)
-            gap_idx = (unsigned)i;
-      }
-      else /* Occupied save slots */
-      {
-         /* Del index: first occupied slot in the wraparound range,
-            after gap index */
-         if (    gap_idx < UINT_MAX && del_idx == UINT_MAX)
-            del_idx = (unsigned)i;
+         if (bits)
+            bits[idx >> 5] |= (uint32_t)1 << (idx & 31);
       }
    }
+   retro_closedir(dir);
 
-   /* Special cases of wraparound */
-
-   /* No previous savestate - set to end, so that first save
-      goes to 0 */
-   if (cnt_in_range == 0)
-   {
-      if (cnt == 0)
-         loa_idx = savestate_max_keep;
-      /* Transient: nothing in current range, but something is present
-       * higher up -> load that */
-      else
-         loa_idx = max_idx;
-      gap_idx    = savestate_max_keep;
-      del_idx    = savestate_max_keep;
-   }
-   /* No gap was found - deduct from current index or default
-      and set (missing) gap index to be deleted */
-   else if (gap_idx == UINT_MAX)
-   {
-      /* Transient: no gap, and max is higher than currently
-       * allowed -> load that, but wrap around so that next
-       * time gap will be present */
-      if (max_idx > savestate_max_keep)
-      {
-         loa_idx = max_idx;
-         gap_idx = 1;
-      }
-      /* Current index is in range, so let's assume it is correct */
-      else if ( (unsigned)curr_state_slot < savestate_max_keep)
-      {
-         loa_idx = curr_state_slot;
-         gap_idx = curr_state_slot + 1;
-      }
-      else
-      {
-         loa_idx = savestate_max_keep;
-         gap_idx = 0;
-      }
-      del_idx    = gap_idx;
-   }
-   /* Gap was found */
+   if (!savestate_max_keep || !cnt_in_range)
+      loa_idx = cnt ? max_idx : MIN(savestate_max_keep, INT_MAX);
    else
    {
-      /* No candidate to delete */
-      /* Either gap is at the end of the range: wraparound.
-         or there is no better idea than the lowest index  */
-      if (del_idx == UINT_MAX)
-         del_idx = 0;
-      /* Adjust load index */
-      if (gap_idx == 0)
-         loa_idx = savestate_max_keep;
+      for (i = 0; i <= savestate_max_keep; i++)
+      {
+         if (!(bits[i >> 5] & ((uint32_t)1 << (i & 31))))
+            continue;
+         if (first_idx == UINT_MAX)
+            first_idx = i;
+         last_idx = i;
+         if (i == gap_idx)
+            gap_idx++;
+         if (     del_idx == UINT_MAX
+               && (curr_state_slot < 0 || i > (unsigned)curr_state_slot))
+            del_idx = i;
+      }
+
+      if (gap_idx > savestate_max_keep)
+      {
+         if (max_idx > savestate_max_keep)
+            loa_idx = max_idx;
+         else if (curr_state_slot >= 0
+               && (unsigned)curr_state_slot <= savestate_max_keep)
+            loa_idx = (unsigned)curr_state_slot;
+         else
+            loa_idx = savestate_max_keep;
+      }
       else
-         loa_idx = gap_idx - 1;
+         loa_idx = gap_idx ? gap_idx - 1 : last_idx;
+      if (del_idx == UINT_MAX)
+         del_idx = first_idx;
    }
+   if (bits != bits_local)
+      free(bits);
 
    RARCH_DBG("[State] Save state scanning finished, used slots (in range): "
-             "%d (%d), max:%d, load index %d, gap index %d, delete index %d.\n",
-             cnt, cnt_in_range, max_idx, loa_idx, gap_idx, del_idx);
-
+             "%u (%u), max:%u, load index %u, gap index %u, delete index %u.\n",
+             (unsigned)cnt, (unsigned)cnt_in_range, max_idx,
+             loa_idx, gap_idx, del_idx);
    if (last_index)
-         *last_index = loa_idx;
+      *last_index = loa_idx;
 
-   if (     s
-         && cnt_in_range >= savestate_max_keep)
+   /* A committed replacement only needs pruning when it added a file. */
+   if (s && cnt_in_range > savestate_max_keep && del_idx != UINT_MAX)
    {
-      strlcpy(s, savefile_root, savefile_root_length + 1);
-      /* ".state0" is just ".state" instead, so don't print that. */
-      if (del_idx > 0)
-         snprintf(s + savefile_root_length, 5, "%d", del_idx);
+      s[0] = '\0';
+      if (name_len < len)
+      {
+         memcpy(s, name_savestate, name_len);
+         s[name_len] = '\0';
+         if (del_idx > 0)
+         {
+            int written = snprintf(s + name_len, len - name_len, "%u", del_idx);
+            if (written < 0 || (size_t)written >= len - name_len)
+               s[0] = '\0';
+         }
+      }
    }
-
-   dir_list_free(dir_list);
 }
 
 /**
@@ -6830,7 +7096,10 @@ static void command_scan_states(
 int command_event_get_next_savestate_auto_index(settings_t *settings)
 {
    unsigned savestate_max_keep = settings->uints.savestate_max_keep;
-   int new_state_slot          = settings->ints.state_slot + 1;
+   int new_state_slot          = settings->ints.state_slot;
+   if (new_state_slot < 0 || new_state_slot == INT_MAX)
+      return 0;
+   new_state_slot++;
    /* If previous save was above the wraparound range, or it overflows,
       return to the start of the range. */
    if (     (savestate_max_keep > 0)
@@ -6845,17 +7114,26 @@ int command_event_get_next_savestate_auto_index(settings_t *settings)
  * @param settings The usual RetroArch settings ptr.
  * @return \c The most recent savestate slot.
  */
-void command_event_set_savestate_auto_index(settings_t *settings)
+unsigned command_event_get_savestate_auto_index(settings_t *settings,
+      const char *state_path)
 {
    unsigned max_idx          = 0;
+   if (state_path)
+      command_scan_states(state_path, strlen(state_path), false,
+            settings->bools.show_hidden_files,
+            settings->uints.savestate_max_keep, settings->ints.state_slot,
+            &max_idx, NULL, 0);
+   return max_idx;
+}
+
+void command_event_set_savestate_auto_index(settings_t *settings)
+{
    bool savestate_auto_index = settings->bools.savestate_auto_index;
    if (savestate_auto_index)
    {
       int prev_slot          = settings->ints.state_slot;
-      command_scan_states(
-            settings->bools.show_hidden_files,
-            settings->uints.savestate_max_keep,
-            settings->ints.state_slot, &max_idx, NULL);
+      unsigned max_idx       = command_event_get_savestate_auto_index(
+            settings, runloop_state_get_ptr()->name.savestate);
       configuration_set_int(settings, settings->ints.state_slot, max_idx);
       RARCH_LOG("[State] %s: #%d (slot reset %d -> %u from on-disk scan, "
             "max_keep %u). If the previous slot was higher, earlier saves "
@@ -6869,26 +7147,35 @@ void command_event_set_savestate_auto_index(settings_t *settings)
       configuration_set_int(settings, settings->ints.state_slot, 0);
 }
 
-/**
- * Deletes the oldest save state and its thumbnail, if needed.
- *
- * @param settings The usual RetroArch settings ptr.
- */
-static void command_event_set_savestate_garbage_collect(settings_t *settings)
+/* The path and policy belong to the write that actually completed. */
+void command_event_set_savestate_garbage_collect(const char *path,
+      int slot, unsigned max_keep, bool show_hidden_files)
 {
    size_t i;
-   char state_to_delete[PATH_MAX_LENGTH] = {0};
-   command_scan_states(
-         settings->bools.show_hidden_files,
-         settings->uints.savestate_max_keep,
-         settings->ints.state_slot, NULL, state_to_delete);
+   unsigned path_slot;
+   const char *ext;
+   char state_to_delete[PATH_MAX_LENGTH];
+   if (!path || slot < 0 || !max_keep)
+      return;
+   ext = path_get_extension(path);
+   if (     strncmp(ext, "state", STRLEN_CONST("state"))
+         || !command_slot_index(ext + STRLEN_CONST("state"), false,
+               &path_slot)
+         || path_slot != (unsigned)slot)
+      return;
+   /* The state name is @path up to its slot suffix */
+   state_to_delete[0] = '\0';
+   command_scan_states(path, ext + STRLEN_CONST("state") - path, false,
+         show_hidden_files, max_keep, slot, NULL,
+         state_to_delete, sizeof(state_to_delete));
    /* Only delete one save state per save action
     * > Conservative behaviour, designed to minimise
     *   the risk of deleting multiple incorrect files
     *   in case of accident */
-   if (*state_to_delete)
+   if (     *state_to_delete
+         && !content_state_file_in_use(state_to_delete)
+         && filestream_delete(state_to_delete) == 0)
    {
-      filestream_delete(state_to_delete);
       RARCH_DBG("[State] Garbage collect, deleting \"%s\".\n",state_to_delete);
       /* Construct the save state thumbnail name
        * and delete that one as well. */
@@ -6899,59 +7186,34 @@ static void command_event_set_savestate_garbage_collect(settings_t *settings)
    }
 }
 
+struct command_save_state
+{
+   unsigned max_keep;
+   int slot;
+   bool show_hidden_files;
+};
+
+static void command_save_state_cb(retro_task_t *task,
+      void *task_data, void *user_data, const char *error)
+{
+   struct command_save_state *save = (struct command_save_state*)user_data;
+   (void)task;
+   if (!error && task_data)
+      command_event_set_savestate_garbage_collect((const char*)task_data,
+            save->slot, save->max_keep, save->show_hidden_files);
+   free(save);
+}
+
 void command_event_set_replay_auto_index(settings_t *settings)
 {
-   size_t i;
-   char elem_base[128];
-   char state_base[128];
-   char state_dir[DIR_MAX_LENGTH];
+   unsigned max_idx       = 0;
+   const char *name_replay = runloop_state_get_ptr()->name.replay;
 
-   struct string_list *dir_list      = NULL;
-   unsigned max_idx                  = 0;
-   runloop_state_t *runloop_st       = runloop_state_get_ptr();
-   const char *name_replay           = runloop_st->name.replay;
-   bool replay_auto_index            = settings->bools.replay_auto_index;
-   bool show_hidden_files            = settings->bools.show_hidden_files;
-
-   if (!replay_auto_index)
+   if (!settings->bools.replay_auto_index || !*name_replay)
       return;
-   /* Find the file in the same directory as runloop_st->name.replay
-    * with the largest numeral suffix.
-    *
-    * E.g. /foo/path/content.replay will try to find
-    * /foo/path/content.replay%d, where %d is the largest number available.
-    */
-   fill_pathname_basedir(state_dir, name_replay,
-         sizeof(state_dir));
-
-   if (!(dir_list = dir_list_new_special(state_dir,
-               DIR_LIST_PLAIN, NULL, show_hidden_files)))
-      return;
-
-   fill_pathname_base(state_base, name_replay, sizeof(state_base));
-
-   for (i = 0; i < dir_list->size; i++)
-   {
-      unsigned idx;
-      const char *end                 = NULL;
-      const char *dir_elem            = dir_list->elems[i].data;
-      size_t _len = fill_pathname_base(elem_base, dir_elem, sizeof(elem_base));
-
-      if (strstr(elem_base, state_base) != elem_base)
-         continue;
-
-      end = dir_elem + _len;
-
-      while ((end > dir_elem) && ISDIGIT((int)end[-1]))
-         end--;
-
-      idx = (unsigned)strtoul(end, NULL, 0);
-      if (idx > max_idx)
-         max_idx = idx;
-   }
-
-   dir_list_free(dir_list);
-
+   /* The highest slot of <name.replay><N> in its folder */
+   command_scan_states(name_replay, strlen(name_replay), true,
+         settings->bools.show_hidden_files, 0, -1, &max_idx, NULL, 0);
    configuration_set_int(settings, settings->ints.replay_slot, max_idx);
 
    if (max_idx)
@@ -6960,83 +7222,70 @@ void command_event_set_replay_auto_index(settings_t *settings)
             max_idx);
 }
 
-void command_event_set_replay_garbage_collect(
-      unsigned max_to_keep,
-      bool show_hidden_files
-      )
+/* After a recording to the replay slot @path has started: when more
+ * than @max_keep slots of its name are on disk, the lowest-numbered
+ * one other than @path is deleted - one per recording, as a state
+ * save prunes one. */
+void command_event_replay_prune(const char *path, unsigned max_keep,
+      bool show_hidden_files)
 {
-  /* TODO: debugme */
-   size_t i, cnt = 0;
-   char tmp[DIR_MAX_LENGTH];
-   runloop_state_t *runloop_st       = runloop_state_get_ptr();
-   const char *name_replay           = runloop_st->name.replay;
-   struct string_list *dir_list      = NULL;
-   unsigned min_idx                  = UINT_MAX;
-   const char *oldest_save           = NULL;
+   char state_dir[DIR_MAX_LENGTH];
+   char victim[PATH_MAX_LENGTH];
+   const char *suffix;
+   const char *base;
+   size_t name_len, base_len;
+   unsigned slot, idx;
+   unsigned min_idx = UINT_MAX;
+   size_t cnt       = 0;
+   struct RDIR *dir;
 
-   /* Similar to command_event_set_replay_auto_index(),
-    * this will find the lowest numbered replay */
-   fill_pathname_basedir(tmp, name_replay, sizeof(tmp));
-
-   if (!(dir_list = dir_list_new_special(tmp,
-               DIR_LIST_PLAIN, NULL, show_hidden_files)))
+   if (!path || !*path || !max_keep)
       return;
+   /* <name.replay><slot>, slot 0 spelled "0" */
+   suffix = path + strlen(path);
+   while (suffix > path && ISDIGIT((unsigned char)suffix[-1]))
+      suffix--;
+   name_len = suffix - path;
+   if (     name_len < STRLEN_CONST("replay")
+         || memcmp(suffix - STRLEN_CONST("replay"), "replay",
+               STRLEN_CONST("replay"))
+         || !command_slot_index(suffix, true, &slot))
+      return;
+   base = path + name_len;
+   while (base > path && base[-1] != '/' && base[-1] != '\\')
+      base--;
+   base_len = path + name_len - base;
 
-   fill_pathname_base(tmp, name_replay, sizeof(tmp));
-
-   for (i = 0; i < dir_list->size; i++)
+   fill_pathname_basedir(state_dir, path, sizeof(state_dir));
+   if (!(dir = retro_opendir_include_hidden(state_dir, show_hidden_files)))
+      return;
+   if (retro_dirent_error(dir))
    {
-      unsigned idx;
-      size_t _len;
-      char elem_base[128];
-      const char *ext                 = NULL;
-      const char *end                 = NULL;
-      const char *dir_elem            = dir_list->elems[i].data;
-
-      if (!dir_elem || !*dir_elem)
-         continue;
-
-      _len = fill_pathname_base(elem_base, dir_elem, sizeof(elem_base));
-
-      /* Only consider files with a '.replayXX' extension
-       * > i.e. Ignore '.replay.auto', '.replay.bak', etc. */
-      ext = path_get_extension(elem_base);
-      if (    (!ext || !*ext)
-          || !string_starts_with_size(ext, "replay", STRLEN_CONST("REPLAY")))
-         continue;
-
-      /* Check whether this file is associated with
-       * the current content */
-      if (!string_starts_with(elem_base, tmp))
-         continue;
-
-      /* This looks like a valid save */
-      cnt++;
-
-      /* > Get index */
-      end = dir_elem + _len;
-
-      while ((end > dir_elem) && ISDIGIT((int)end[-1]))
-         end--;
-
-      idx = string_to_unsigned(end);
-
-      /* > Check if this is the lowest index so far */
-      if (idx < min_idx)
-      {
-         min_idx     = idx;
-         oldest_save = dir_elem;
-      }
+      retro_closedir(dir);
+      return;
    }
+   while (retro_readdir(dir))
+   {
+      const char *name = retro_dirent_get_name(dir);
+      if (     !name
+            || (!show_hidden_files && (*name == '.' || *name == '$'))
+            || strncmp(name, base, base_len)
+            || !command_slot_index(name + base_len, true, &idx)
+            || retro_dirent_is_dir(dir, NULL))
+         continue;
+      cnt++;
+      if (idx != slot && idx < min_idx)
+         min_idx = idx;
+   }
+   retro_closedir(dir);
 
-   /* Only delete one save state per save action
-    * > Conservative behaviour, designed to minimise
-    *   the risk of deleting multiple incorrect files
-    *   in case of accident */
-   if (oldest_save && *oldest_save && (cnt > max_to_keep))
-      filestream_delete(oldest_save);
-
-   dir_list_free(dir_list);
+   if (cnt <= max_keep || min_idx == UINT_MAX || name_len >= sizeof(victim))
+      return;
+   memcpy(victim, path, name_len);
+   snprintf(victim + name_len, sizeof(victim) - name_len, "%u", min_idx);
+   if (filestream_delete(victim) == 0)
+      RARCH_LOG("[Replay] Over the limit of %u, deleted \"%s\".\n",
+            max_keep, victim);
 }
 
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
@@ -7406,7 +7655,24 @@ bool command_event_main_state(unsigned cmd)
 
                if (cmd == CMD_EVENT_SAVE_STATE)
                {
-                  queued = content_save_state(state_path, true);
+                  if (savestate_auto_index && savestate_max_keep > 0)
+                  {
+                     struct command_save_state *save =
+                           (struct command_save_state*)malloc(sizeof(*save));
+                     queued = false;
+                     if (save)
+                     {
+                        save->slot = settings->ints.state_slot;
+                        save->max_keep = savestate_max_keep;
+                        save->show_hidden_files = settings->bools.show_hidden_files;
+                        queued = content_save_state_notify(state_path, true,
+                              command_save_state_cb, save);
+                        if (!queued)
+                           free(save);
+                     }
+                  }
+                  else
+                     queued = content_save_state(state_path, true);
                   RARCH_LOG("[State] Save dispatch for slot %d, path "
                         "\"%s\": content_save_state queued=%s "
                         "(auto_index=%s, max_keep=%u). NOTE: actual disk "
@@ -7425,13 +7691,7 @@ bool command_event_main_state(unsigned cmd)
                            path_basename(state_path));
                }
                else
-                  content_save_state_to_ram();
-
-               /* Clean up excess savestates if necessary: not for a
-                * save that was turned away, which wrote nothing */
-               if (     queued
-                     && savestate_auto_index && (savestate_max_keep > 0))
-                  command_event_set_savestate_garbage_collect(settings);
+                  queued = content_save_state_to_ram();
 
                if (frame_time_counter_auto_reset)
                   video_st->frame_time_count = 0;
@@ -7563,7 +7823,8 @@ static void command_reinit_snapshot_cb(void *userdata,
    if (!*ctx->buf_p)
       return;
 
-   memcpy(*ctx->buf_p, data, want);
+   if (*ctx->buf_p != data)
+      memcpy(*ctx->buf_p, data, want);
    ctx->dims = dims;
    ctx->p    = pitch;
    ctx->size = want;
@@ -7642,6 +7903,7 @@ bool command_event_reinit(const int flags)
 
 
 
+   if (flags & DRIVER_VIDEO_AND_INPUT_MASK)
    {
       struct command_reinit_snapshot_ctx ctx;
       ctx.buf_p = &cached_snapshot;
